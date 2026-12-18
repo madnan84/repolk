@@ -469,20 +469,13 @@ class LayarKacaProvider : MainAPI() {
                 this.quality = quality
                 this.year = year
                 this.score = Score.from10(rating)
-                if (seasonNo != null) this.season = seasonNo
-                if (episodeNo != null) this.episode = episodeNo
             }
         } else {
-            val durationMin = parseDurationMinutes(
-                durationEl?.attr("content")?.takeIf { it.isNotBlank() }
-                    ?: durationEl?.text()?.trim()
-            )
             newMovieSearchResponse(displayTitle, href, TvType.Movie) {
                 this.posterUrl = posterUrl
                 this.quality = quality
                 this.year = year
                 this.score = Score.from10(rating)
-                if (durationMin != null) this.duration = durationMin
             }
         }
     }
@@ -743,16 +736,10 @@ class LayarKacaProvider : MainAPI() {
                     this.trailers.add(TrailerData(extractorUrl = finalTrailerUrl, referer = null, raw = false))
             }
         } else {
-            val detailDurationMin = parseDurationMinutes(
-                document.selectFirst("span.duration, div.info-tag, span.runtime")?.let { el ->
-                    el.attr("content").takeIf { it.isNotBlank() } ?: el.text().trim()
-                }
-            )
             newMovieLoadResponse(displayTitle, cleanUrl, TvType.Movie, cleanUrl) {
                 this.posterUrl           = tmdbPoster ?: fallbackPoster
                 this.backgroundPosterUrl = tmdbBackdrop ?: tmdbPoster ?: fallbackPoster
                 this.plot = plot; this.year = year
-                this.duration = detailDurationMin
                 this.score = Score.from(ratingScore, 10)
                 this.tags = tags; this.actors = actors; this.recommendations = movieRecommendations
                 if (!finalTrailerUrl.isNullOrEmpty())
