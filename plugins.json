@@ -2,13 +2,13 @@
     {
         "url": "https://raw.githubusercontent.com/madnan84/repolk/builds/LayarKacaProvider.cs3",
         "status": 1,
-        "version": 17,
+        "version": 19,
         "name": "LayarKacaProvider",
         "internalName": "LayarKacaProvider",
         "authors": [
-            "aldry84"
+            "madnan"
         ],
-        "fileSize": 116010,
+        "fileSize": 109402,
         "repositoryUrl": "https://github.com/madnan84/repolk",
         "language": "id",
         "tvTypes": [
@@ -16,8 +16,8 @@
             "TvSeries",
             "Movie"
         ],
-        "iconUrl": "https://assets.lk21.party/favicons/apple-icon-144x144.png",
+        "iconUrl": "https://www.google.com/s2/favicons?domain=https://tv13.lk21official.cc&sz=%size%",
         "apiVersion": 1,
-        "fileHash": "sha256-63f9ab12ca8c8514747de5f09cd0f88da8cc9f234c0f998f2cb84f1fa7dfa989"
+        "fileHash": "sha256-577d488b788e93ab23a59ef0c37be81e593e5bd0c764376362eeab73a0a7e79c"
     }
 ]
