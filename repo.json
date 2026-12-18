@@ -1,0 +1,8 @@
+{
+  "name": "RepoGratis",
+  "description": "CloudStream Premium Repository",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/madnan84/repolk/builds/plugins.json"
+  ]
+}

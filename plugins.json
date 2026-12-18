@@ -1,0 +1,23 @@
+[
+    {
+        "url": "https://raw.githubusercontent.com/madnan84/repolk/builds/LayarKacaProvider.cs3",
+        "status": 1,
+        "version": 17,
+        "name": "LayarKacaProvider",
+        "internalName": "LayarKacaProvider",
+        "authors": [
+            "aldry84"
+        ],
+        "fileSize": 116010,
+        "repositoryUrl": "https://github.com/madnan84/repolk",
+        "language": "id",
+        "tvTypes": [
+            "AsianDrama",
+            "TvSeries",
+            "Movie"
+        ],
+        "iconUrl": "https://assets.lk21.party/favicons/apple-icon-144x144.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-63f9ab12ca8c8514747de5f09cd0f88da8cc9f234c0f998f2cb84f1fa7dfa989"
+    }
+]
