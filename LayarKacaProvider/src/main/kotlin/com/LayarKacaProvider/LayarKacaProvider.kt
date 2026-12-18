@@ -367,6 +367,47 @@ class LayarKacaProvider : MainAPI() {
         return cleanUrl.replace(Regex("-\\d{2,4}x\\d{2,4}"), "")
     }
 
+    private fun parseDurationMinutes(rawDuration: String?): Int? {
+        val text = rawDuration?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        // Format ISO 8601 seperti PT2H7M atau PT1M47S
+        Regex("(?i)^PT(?:(\\d+)H)?(?:(\\d+)M)?(?:(\\d+)S)?$").matchEntire(text)?.let { m ->
+            val h = m.groupValues[1].toIntOrNull() ?: 0
+            val min = m.groupValues[2].toIntOrNull() ?: 0
+            val sec = m.groupValues[3].toIntOrNull() ?: 0
+            val totalMin = h * 60 + min + if (sec >= 30) 1 else 0
+            if (totalMin > 0) return totalMin
+        }
+        // Format jam:menit atau menit:detik seperti 02:29 atau 1:45:00
+        val parts = text.split(":").mapNotNull { it.trim().toIntOrNull() }
+        if (parts.size == 2) {
+            return if (parts[0] > 0) parts[0] else null
+        }
+        if (parts.size >= 3) {
+            return parts[0] * 60 + parts[1]
+        }
+        return Regex("\\b(\\d{1,3})\\s*(?:min|menit|m)\\b", RegexOption.IGNORE_CASE)
+            .find(text)?.groupValues?.get(1)?.toIntOrNull()
+    }
+
+    private fun parsePosterRating(element: Element): Double? {
+        val ratingEl = element.selectFirst("span.rating") ?: return null
+        val raw = ratingEl.selectFirst("[itemprop='ratingValue']")?.text()?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: ratingEl.text().trim()
+        return Regex("\\b(\\d+(?:\\.\\d+)?)\\b").find(raw)?.groupValues?.get(1)?.toDoubleOrNull()
+    }
+
+    private fun parseSeasonNumber(element: Element): Int? {
+        val durText = element.selectFirst("span.duration")?.text()?.trim().orEmpty()
+        return Regex("(?i)\\bS(?:eason)?\\.?\\s*(\\d+)\\b").find(durText)?.groupValues?.get(1)?.toIntOrNull()
+    }
+
+    private fun parseEpisodeNumber(element: Element): Int? {
+        val epText = element.selectFirst("span.episode")?.text()?.trim().orEmpty()
+        return Regex("(?i)\\bEp(?:s|isode)?\\.?\\s*(\\d+)\\b").find(epText)?.groupValues?.get(1)?.toIntOrNull()
+    }
+
     data class TmdbSearchResponse(val results: List<TmdbResult>?)
     data class TmdbResult(
         val backdrop_path: String?,
@@ -415,16 +456,33 @@ class LayarKacaProvider : MainAPI() {
         val displayTitle = formatTitleWithYear(cleanTitle, year)
 
         val quality  = getQualityFromString(element.select("span.label").text())
+        val rating   = parsePosterRating(element)
+        val durationEl = element.selectFirst("span.duration")
         val isSeries = element.select("span.episode").isNotEmpty()
-            || element.select("span.duration").text().contains("S.")
+            || durationEl?.text()?.contains("S.") == true
 
         return if (isSeries) {
+            val seasonNo = parseSeasonNumber(element)
+            val episodeNo = parseEpisodeNumber(element)
             newTvSeriesSearchResponse(displayTitle, href, TvType.TvSeries) {
-                this.posterUrl = posterUrl; this.quality = quality; this.year = year
+                this.posterUrl = posterUrl
+                this.quality = quality
+                this.year = year
+                this.score = Score.from10(rating)
+                if (seasonNo != null) this.season = seasonNo
+                if (episodeNo != null) this.episode = episodeNo
             }
         } else {
+            val durationMin = parseDurationMinutes(
+                durationEl?.attr("content")?.takeIf { it.isNotBlank() }
+                    ?: durationEl?.text()?.trim()
+            )
             newMovieSearchResponse(displayTitle, href, TvType.Movie) {
-                this.posterUrl = posterUrl; this.quality = quality; this.year = year
+                this.posterUrl = posterUrl
+                this.quality = quality
+                this.year = year
+                this.score = Score.from10(rating)
+                if (durationMin != null) this.duration = durationMin
             }
         }
     }
@@ -587,6 +645,7 @@ class LayarKacaProvider : MainAPI() {
         val year         = document.select("span.year").text().toIntOrNull()
             ?: Regex("(\\d{4})").find(document.select("div.info-tag").text())?.value?.toIntOrNull()
             ?: Regex("\\b(\\d{4})\\b").find(rawTitle)?.value?.toIntOrNull()
+        val displayTitle = formatTitleWithYear(title, year)
         val tags         = document.select("div.tag-list a, div.genre a").map { it.text() }
         val actors       = document.select("div.detail p:contains(Bintang Film) a, div.cast a")
             .map { ActorData(Actor(it.text(), "")) }
@@ -674,7 +733,7 @@ class LayarKacaProvider : MainAPI() {
         val finalTrailerUrl = if (!ytId.isNullOrEmpty()) "https://www.youtube.com/watch?v=$ytId" else null
 
         return if (episodes.isNotEmpty()) {
-            newTvSeriesLoadResponse(title, cleanUrl, TvType.TvSeries, episodes) {
+            newTvSeriesLoadResponse(displayTitle, cleanUrl, TvType.TvSeries, episodes) {
                 this.posterUrl           = tmdbPoster ?: fallbackPoster
                 this.backgroundPosterUrl = tmdbBackdrop ?: tmdbPoster ?: fallbackPoster
                 this.plot = plot; this.year = year
@@ -684,10 +743,16 @@ class LayarKacaProvider : MainAPI() {
                     this.trailers.add(TrailerData(extractorUrl = finalTrailerUrl, referer = null, raw = false))
             }
         } else {
-            newMovieLoadResponse(title, cleanUrl, TvType.Movie, cleanUrl) {
+            val detailDurationMin = parseDurationMinutes(
+                document.selectFirst("span.duration, div.info-tag, span.runtime")?.let { el ->
+                    el.attr("content").takeIf { it.isNotBlank() } ?: el.text().trim()
+                }
+            )
+            newMovieLoadResponse(displayTitle, cleanUrl, TvType.Movie, cleanUrl) {
                 this.posterUrl           = tmdbPoster ?: fallbackPoster
                 this.backgroundPosterUrl = tmdbBackdrop ?: tmdbPoster ?: fallbackPoster
                 this.plot = plot; this.year = year
+                this.duration = detailDurationMin
                 this.score = Score.from(ratingScore, 10)
                 this.tags = tags; this.actors = actors; this.recommendations = movieRecommendations
                 if (!finalTrailerUrl.isNullOrEmpty())
