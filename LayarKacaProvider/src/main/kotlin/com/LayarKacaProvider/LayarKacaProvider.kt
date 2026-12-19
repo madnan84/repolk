@@ -950,7 +950,7 @@ class LayarKacaProvider : MainAPI() {
                 buildString {
                     append("Durasi: $movieDurationLabel ($movieDurationMinutes menit)")
                     if (plot.isNotBlank()) {
-                        append("\n\n")
+                        append("\n\u00A0\n")
                         append(plot)
                     }
                 }
