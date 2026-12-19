@@ -945,23 +945,12 @@ class LayarKacaProvider : MainAPI() {
             }
         } else {
             val movieDurationMinutes = extractDetailDurationMinutes(document, detailScope)
-            val movieDurationLabel = formatDurationLabel(movieDurationMinutes)
-            val moviePlot = if (movieDurationLabel != null && !plot.contains("Durasi:", ignoreCase = true)) {
-                buildString {
-                    append("Durasi: $movieDurationLabel ($movieDurationMinutes menit)")
-                    if (plot.isNotBlank()) {
-                        append("\n\u00A0\n")
-                        append(plot)
-                    }
-                }
-            } else {
-                plot
-            }
             newMovieLoadResponse(displayTitle, cleanUrl, TvType.Movie, cleanUrl) {
                 this.posterUrl           = tmdbPoster ?: fallbackPoster
                 this.backgroundPosterUrl = tmdbBackdrop ?: tmdbPoster ?: fallbackPoster
-                this.plot = moviePlot; this.year = year
+                this.plot = plot; this.year = year
                 this.score = Score.from10(ratingValue)
+                this.duration = movieDurationMinutes
                 this.tags = tags; this.actors = actors; this.recommendations = movieRecommendations
                 if (!finalTrailerUrl.isNullOrEmpty())
                     this.trailers.add(TrailerData(extractorUrl = finalTrailerUrl, referer = null, raw = false))
