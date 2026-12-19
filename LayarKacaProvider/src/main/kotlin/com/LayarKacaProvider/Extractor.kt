@@ -554,6 +554,7 @@ open class AbyssExtractor : ExtractorApi() {
             val datas = Regex("""datas\s*=\s*"([^"]+)"""").find(html)?.groupValues?.get(1) ?: return
 
             val decodedDatas = String(Base64.decode(datas, Base64.DEFAULT), Charsets.ISO_8859_1)
+            logHydraxPayload("H3_OUTER_JSON", decodedDatas)
             val dataJson = jsonMapper.readValue(decodedDatas, HydraxData::class.java)
 
             val infoSlug = dataJson.slug ?: slug
@@ -573,8 +574,9 @@ open class AbyssExtractor : ExtractorApi() {
             val ivSpec = IvParameterSpec(ivBytes)
             cipher.init(Cipher.DECRYPT_MODE, secretKey, ivSpec)
 
-            val decryptedBytes = cipher.doFinal(mediaStr.toByteArray(Charsets.ISO_8859_1))
-            val mediaJson = jsonMapper.readValue(String(decryptedBytes, Charsets.UTF_8), HydraxMedia::class.java)
+            val decryptedText = String(cipher.doFinal(mediaStr.toByteArray(Charsets.ISO_8859_1)), Charsets.UTF_8)
+            logHydraxPayload("H3_DECRYPTED_JSON", decryptedText)
+            val mediaJson = jsonMapper.readValue(decryptedText, HydraxMedia::class.java)
 
             val mp4Sources = mediaJson.mp4?.sources.orEmpty()
             Log.i("HydraxProxy", "H3_SOURCE_LIST count=${mp4Sources.size} labels=${mp4Sources.joinToString { it.label.orEmpty() }}")
@@ -627,6 +629,13 @@ open class AbyssExtractor : ExtractorApi() {
             }
         } catch (e: Exception) {
             e.printStackTrace()
+        }
+    }
+
+    private fun logHydraxPayload(tag: String, payload: String) {
+        // Android logcat membatasi panjang satu baris; pecah agar struktur JSON tidak terpotong.
+        payload.chunked(2500).forEachIndexed { index, chunk ->
+            Log.d("HydraxProxy", "$tag part=${index + 1} data=$chunk")
         }
     }
 
