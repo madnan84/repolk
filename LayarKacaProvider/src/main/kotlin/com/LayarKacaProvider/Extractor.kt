@@ -1103,16 +1103,25 @@ open class CastExtractor : ExtractorApi() {
         }
         val videoId = playerUri.path?.trimEnd('/')?.substringAfterLast('/')
             ?.takeIf { it.isNotBlank() } ?: return
-        val isCurrentGn1r5n = playerUri.host.equals("gn1r5n.org", ignoreCase = true) ||
-            playerUri.host?.endsWith(".gn1r5n.org", ignoreCase = true) == true
+        val refererUri = runCatching { referer?.let { URI(it) } }.getOrNull()
+        val isVideonodeEmbed = refererUri?.host?.let {
+            it.equals("videonode.de", ignoreCase = true) || it.endsWith(".videonode.de", ignoreCase = true)
+        } == true ||
+            playerUri.host.equals("gn1r5n.org", ignoreCase = true) ||
+            playerUri.host?.endsWith(".gn1r5n.org", ignoreCase = true) == true ||
+            playerUri.host.equals("mfw09.org", ignoreCase = true) ||
+            playerUri.host?.endsWith(".mfw09.org", ignoreCase = true) == true
+
+        val embedOrigin = if (isVideonodeEmbed) "videonode.de" else "playeriframe.sbs"
+        val embedReferer = if (isVideonodeEmbed) "https://videonode.de/" else "https://playeriframe.sbs/"
 
         val commonHeaders = mapOf(
             "User-Agent"       to CAST_UA,
             "Origin"           to playerOrigin,
             "Referer"          to url,
-            "X-Embed-Origin"   to if (isCurrentGn1r5n) "videonode.de" else "playeriframe.sbs",
+            "X-Embed-Origin"   to embedOrigin,
             "X-Embed-Parent"   to url,
-            "X-Embed-Referer"  to if (isCurrentGn1r5n) "https://videonode.de/" else "https://playeriframe.sbs/"
+            "X-Embed-Referer"  to embedReferer
         )
 
         try {
