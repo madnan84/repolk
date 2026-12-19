@@ -1236,8 +1236,7 @@ open class CastExtractor : ExtractorApi() {
                 }
             }
 
-            var realUrl: String? = null
-            var qualityLabel = "HD"
+            var castSources: List<CastSource> = emptyList()
 
             for (keyBytes in keysToTest) {
                 try {
@@ -1249,75 +1248,91 @@ open class CastExtractor : ExtractorApi() {
                     val jsonString = String(decrypted, Charsets.UTF_8)
                     val parsedData = jsonMapper.readValue(jsonString, CastDecrypted::class.java)
 
-                    realUrl      = parsedData?.sources?.firstOrNull()?.url
-                    qualityLabel = parsedData?.sources?.firstOrNull()?.label ?: "HD"
-
-                    if (realUrl != null) break
+                    val validSources = parsedData?.sources
+                        ?.filter { !it.url.isNullOrBlank() }
+                        ?.distinctBy { it.url }
+                        .orEmpty()
+                    if (validSources.isNotEmpty()) {
+                        castSources = validSources
+                        break
+                    }
                 } catch (e: Exception) {}
             }
 
-            val finalMediaUrl = realUrl
-            if (finalMediaUrl != null) {
+            if (castSources.isNotEmpty()) {
                 Log.d(
                     DEBUG_TAG,
-                    "extractor=Cast aesDecryptSuccess=true mediaHost=" +
-                        runCatching { URI(finalMediaUrl).host }.getOrNull()
+                    "extractor=Cast aesDecryptSuccess=true sourceCount=${castSources.size} " +
+                        "labels=${castSources.joinToString(",") { it.label ?: "HD" }}"
                 )
 
                 val mediaHeaders = mapOf(
                     "Referer" to "$playerOrigin/",
                     "User-Agent" to CAST_MEDIA_UA
                 )
-                val normalVariants = mutableListOf<Pair<String, String>>()
-                var hlsMasterStatus = "FETCH_FAILED"
-                var iframeVariantCount = 0
+                val collectedVariants = mutableListOf<Pair<String, String>>()
 
-                try {
-                    val masterRes = app.get(finalMediaUrl, headers = mediaHeaders)
-                    hlsMasterStatus = masterRes.code.toString()
-                    val masterText = masterRes.text
-                    val lines = masterText.lines().map { it.trim() }
-                    val validMaster = masterRes.code in 200..299 &&
-                        masterText.trimStart().startsWith("#EXTM3U")
+                castSources.forEach { src ->
+                    val srcUrl = src.url?.takeIf { it.isNotBlank() } ?: return@forEach
+                    val srcLabel = src.label?.takeIf { it.isNotBlank() } ?: "HD"
+                    val normalVariants = mutableListOf<Pair<String, String>>()
+                    var hlsMasterStatus = "FETCH_FAILED"
+                    var iframeVariantCount = 0
 
-                    iframeVariantCount = lines.count {
-                        it.startsWith("#EXT-X-I-FRAME-STREAM-INF:")
-                    }
+                    try {
+                        val masterRes = app.get(srcUrl, headers = mediaHeaders)
+                        hlsMasterStatus = masterRes.code.toString()
+                        val masterText = masterRes.text
+                        val lines = masterText.lines().map { it.trim() }
+                        val validMaster = masterRes.code in 200..299 &&
+                            masterText.trimStart().startsWith("#EXTM3U")
 
-                    if (validMaster) {
-                        lines.forEachIndexed { index, line ->
-                            if (!line.startsWith("#EXT-X-STREAM-INF:")) return@forEachIndexed
-
-                            val childUri = lines.drop(index + 1).firstOrNull {
-                                it.isNotBlank() && !it.startsWith("#")
-                            } ?: return@forEachIndexed
-                            val absoluteChild = runCatching {
-                                URI(finalMediaUrl).resolve(childUri).toString()
-                            }.getOrNull() ?: return@forEachIndexed
-                            val height = Regex("RESOLUTION=\\d+x(\\d+)")
-                                .find(line)?.groupValues?.getOrNull(1)
-                            val variantLabel = height?.let { "${it}p" } ?: qualityLabel
-                            normalVariants.add(absoluteChild to variantLabel)
+                        iframeVariantCount = lines.count {
+                            it.startsWith("#EXT-X-I-FRAME-STREAM-INF:")
                         }
+
+                        if (validMaster) {
+                            lines.forEachIndexed { index, line ->
+                                if (!line.startsWith("#EXT-X-STREAM-INF:")) return@forEachIndexed
+
+                                val childUri = lines.drop(index + 1).firstOrNull {
+                                    it.isNotBlank() && !it.startsWith("#")
+                                } ?: return@forEachIndexed
+                                val absoluteChild = runCatching {
+                                    URI(srcUrl).resolve(childUri).toString()
+                                }.getOrNull() ?: return@forEachIndexed
+                                val height = Regex("RESOLUTION=\\d+x(\\d+)")
+                                    .find(line)?.groupValues?.getOrNull(1)
+                                val variantLabel = height?.let { "${it}p" } ?: srcLabel
+                                normalVariants.add(absoluteChild to variantLabel)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w(DEBUG_TAG, "extractor=Cast hlsMasterParseFallback reason=${e.javaClass.simpleName}")
                     }
-                } catch (e: Exception) {
-                    Log.w(DEBUG_TAG, "extractor=Cast hlsMasterParseFallback reason=${e.javaClass.simpleName}")
+
+                    Log.d(
+                        DEBUG_TAG,
+                        "extractor=Cast sourceLabel=$srcLabel hlsMasterStatus=$hlsMasterStatus " +
+                            "normalVariantCount=${normalVariants.size} iframeVariantCount=$iframeVariantCount"
+                    )
+
+                    if (normalVariants.isNotEmpty()) {
+                        collectedVariants.addAll(normalVariants)
+                    } else {
+                        collectedVariants.add(srcUrl to srcLabel)
+                    }
                 }
 
-                Log.d(DEBUG_TAG, "extractor=Cast hlsMasterStatus=$hlsMasterStatus")
-                Log.d(DEBUG_TAG, "extractor=Cast normalVariantCount=${normalVariants.size}")
-                Log.d(DEBUG_TAG, "extractor=Cast iframeVariantCount=$iframeVariantCount")
-                Log.d(DEBUG_TAG, "extractor=Cast iframeVariantIgnored=${iframeVariantCount > 0}")
-
-                val playableVariants = normalVariants.ifEmpty {
-                    mutableListOf(finalMediaUrl to qualityLabel)
-                }
+                val playableVariants = collectedVariants
+                    .distinctBy { it.first }
+                    .sortedByDescending { castLabelToQuality(it.second) }
 
                 playableVariants.forEach { (mediaUrl, variantLabel) ->
                     val selectedPath = runCatching {
                         URI(mediaUrl).let { "${it.host}${it.path}" }
                     }.getOrDefault("invalid")
-                    Log.d(DEBUG_TAG, "extractor=Cast selectedNormalVariant=$selectedPath")
+                    Log.d(DEBUG_TAG, "extractor=Cast selectedNormalVariant=$selectedPath label=$variantLabel")
                     callback(
                         newExtractorLink(
                             source = "CAST HD",
@@ -1332,8 +1347,7 @@ open class CastExtractor : ExtractorApi() {
                     )
                     Log.d(
                         DEBUG_TAG,
-                        "extractor=Cast callbackMedia=true referer=$playerOrigin/ " +
-                            "fallback=${normalVariants.isEmpty()}"
+                        "extractor=Cast callbackMedia=true referer=$playerOrigin/ label=$variantLabel"
                     )
                 }
             }
