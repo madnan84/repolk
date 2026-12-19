@@ -576,15 +576,23 @@ open class AbyssExtractor : ExtractorApi() {
             val decryptedBytes = cipher.doFinal(mediaStr.toByteArray(Charsets.ISO_8859_1))
             val mediaJson = jsonMapper.readValue(String(decryptedBytes, Charsets.UTF_8), HydraxMedia::class.java)
 
-            val mp4Sources = mediaJson.mp4?.sources
+            val mp4Sources = mediaJson.mp4?.sources.orEmpty()
+            Log.i("HydraxProxy", "H3_SOURCE_LIST count=${mp4Sources.size} labels=${mp4Sources.joinToString { it.label.orEmpty() }}")
 
-            mp4Sources?.forEach { src ->
+            mp4Sources.forEach { src ->
                 val label = src.label ?: "Unknown"
-                val path = src.path ?: ""
-                val baseUrl = src.url ?: ""
+                val path = src.path.orEmpty()
+                val baseUrl = src.url.orEmpty()
+                // Hydrax responses are not uniform: some entries provide base+path,
+                // while others provide a complete URL in either field.
+                val srcUrl = when {
+                    path.startsWith("https://") || path.startsWith("http://") -> path
+                    baseUrl.startsWith("https://") || baseUrl.startsWith("http://") ->
+                        if (path.isNotBlank()) "${baseUrl.trimEnd('/')}/${path.trimStart('/')}" else baseUrl
+                    else -> ""
+                }
 
-                if (path.isNotEmpty() && baseUrl.isNotEmpty()) {
-                    val srcUrl = "$baseUrl/$path"
+                if (srcUrl.isNotBlank()) {
 
                     val filename = path.substringAfterLast("/")
                     val fnHash = MessageDigest.getInstance("MD5").digest(filename.toByteArray(Charsets.UTF_8))
@@ -737,6 +745,50 @@ open class Lk21TurboExtractor : ExtractorApi() {
     }
 }
 
+private data class HlsVariant(val label: String, val url: String)
+
+private fun qualityFromLabel(label: String): Int = when {
+    label.contains("2160") || label.contains("4k", ignoreCase = true) -> Qualities.P2160.value
+    label.contains("1440") -> Qualities.P1440.value
+    label.contains("1080") -> Qualities.P1080.value
+    label.contains("720") -> Qualities.P720.value
+    label.contains("480") -> Qualities.P480.value
+    label.contains("360") -> Qualities.P360.value
+    else -> Qualities.Unknown.value
+}
+
+private fun parseHlsMasterVariants(playlist: String, masterUrl: String): List<HlsVariant> {
+    if (!playlist.contains("#EXTM3U") || !playlist.contains("#EXT-X-STREAM-INF")) {
+        return emptyList()
+    }
+
+    val lines = playlist.lineSequence().map { it.trim() }.toList()
+    val result = mutableListOf<HlsVariant>()
+    for (index in lines.indices) {
+        val info = lines[index]
+        if (!info.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) continue
+        val uri = lines.drop(index + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+            ?: continue
+        val resolution = Regex("""RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE)
+            .find(info)?.groupValues?.getOrNull(1)
+        val name = Regex("""NAME=\"([^\"]+)\"""", RegexOption.IGNORE_CASE)
+            .find(info)?.groupValues?.getOrNull(1)
+        val bandwidth = Regex("""AVERAGE-BANDWIDTH=(\d+)|BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+            .find(info)?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }
+        val label = when {
+            !resolution.isNullOrBlank() -> "${resolution}p"
+            !name.isNullOrBlank() -> name
+            !bandwidth.isNullOrBlank() -> "${(bandwidth.toLong() / 1000)}k"
+            else -> "Auto"
+        }
+        val absolute = runCatching { URI(masterUrl).resolve(uri).toString() }.getOrDefault(uri)
+        if (absolute.startsWith("http://") || absolute.startsWith("https://")) {
+            result.add(HlsVariant(label, absolute))
+        }
+    }
+    return result.distinctBy { it.url }
+}
+
 // =========================================================================
 // EXTRACTOR 3: PLAYCDN P2P
 // =========================================================================
@@ -872,17 +924,45 @@ open class PlayCdnP2PExtractor : ExtractorApi() {
                 ExtractorLinkType.M3U8
             }
 
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = "PlayCDN P2P",
-                    url = mediaUrl,
-                    type = mediaType
-                ) {
-                    // P1E proved stream.playcdn.de works without Referer/Origin.
-                    this.quality = Qualities.Unknown.value
+            // PlayCDN returns a master playlist on some titles. Expose each real
+            // variant as a separate Cloudstream link instead of one generic link.
+            val variants = if (mediaType == ExtractorLinkType.M3U8) {
+                runCatching {
+                    val playlist = client.newCall(
+                        requestBuilder(mediaUrl, playerUrl).get().build()
+                    ).execute().use { response ->
+                        if (response.isSuccessful) response.body.string() else ""
+                    }
+                    parseHlsMasterVariants(playlist, mediaUrl)
+                }.getOrDefault(emptyList())
+            } else emptyList()
+
+            if (variants.isNotEmpty()) {
+                variants.forEach { variant ->
+                    callback(
+                        newExtractorLink(
+                            source = name,
+                            name = "PlayCDN ${variant.label}",
+                            url = variant.url,
+                            type = ExtractorLinkType.M3U8
+                        ) {
+                            this.quality = qualityFromLabel(variant.label)
+                        }
+                    )
                 }
-            )
+            } else {
+                callback(
+                    newExtractorLink(
+                        source = name,
+                        name = "PlayCDN P2P",
+                        url = mediaUrl,
+                        type = mediaType
+                    ) {
+                        // P1E proved stream.playcdn.de works without Referer/Origin.
+                        this.quality = Qualities.Unknown.value
+                    }
+                )
+            }
 
             Log.d(
                 DEBUG_TAG,
