@@ -10,6 +10,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.annotation.JsonProperty
@@ -56,6 +57,7 @@ data class HydraxMedia(
 
 data class HydraxMp4(
     @JsonProperty("sources") val sources: List<HydraxSource>? = null,
+    @JsonProperty("domains") val domains: JsonNode? = null,
     // Hydrax menyimpan URL final untuk tiap resolusi di properti bernama "fristDatas".
     @JsonProperty("fristDatas") val firstDatas: List<HydraxFirstData>? = null
 )
@@ -67,6 +69,8 @@ data class HydraxSource(
     @JsonProperty("path") val path: String? = null,
     @JsonProperty("url") val url: String? = null,
     @JsonProperty("size") val size: Long? = null,
+    @JsonProperty("partSize") val partSize: Long? = null,
+    @JsonProperty("sub") val sub: String? = null,
     @JsonProperty("status") val status: Boolean? = null
 )
 
@@ -141,6 +145,11 @@ object HydraxProxy {
 
     private val partMapCache = ConcurrentHashMap<String, PartMap>()
 
+    private fun safeUrlForProxyLog(value: String): String = try {
+        val uri = URI(value)
+        "${uri.host ?: "unknown-host"}${uri.path.orEmpty().take(500)}"
+    } catch (_: Exception) { "INVALID_URL" }
+
     private val proxyClient by lazy {
         app.baseClient.newBuilder()
             .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
@@ -185,6 +194,13 @@ object HydraxProxy {
                     return null
                 }
                 val contentRange = response.header("Content-Range").orEmpty()
+                Log.i(
+                    "HydraxProxy",
+                    "sourceProbe sourceId=$sourceId status=${response.code} " +
+                        "host=${response.request.url.host} path=${response.request.url.encodedPath} " +
+                        "contentRange=$contentRange contentLength=${response.header("Content-Length") ?: "UNKNOWN"} " +
+                        "acceptRanges=${response.header("Accept-Ranges") ?: "UNKNOWN"}"
+                )
                 Regex("(?i)^bytes\\s+\\d+-\\d+/(\\d+)$")
                     .find(contentRange)?.groupValues?.getOrNull(1)?.toLongOrNull()
                     ?: response.header("Content-Length")?.toLongOrNull()
@@ -357,7 +373,9 @@ object HydraxProxy {
             Log.i(
                 "HydraxProxy",
                 "[$clientId] H3_RANGE sourceId=$sourceId urlMode=single " +
-                    "range=$serverRangeHeader virtualTotal=${partMap.virtualTotalSize}"
+                    "globalStart=$reqStart globalEnd=${reqEnd ?: "OPEN"} localStart=$localOffset localEnd=$localEnd " +
+                    "range=$serverRangeHeader virtualTotal=${partMap.virtualTotalSize} " +
+                    "maxRange=${partMap.maxRangeSize} target=${safeUrlForProxyLog(targetUrl)}"
             )
 
             val request = Request.Builder()
@@ -580,7 +598,7 @@ open class AbyssExtractor : ExtractorApi() {
             val datas = Regex("""datas\s*=\s*"([^"]+)"""").find(html)?.groupValues?.get(1) ?: return
 
             val decodedDatas = String(Base64.decode(datas, Base64.DEFAULT), Charsets.ISO_8859_1)
-            logHydraxPayload("H3_OUTER_JSON", decodedDatas)
+            Log.d("HydraxProxy", "H3_OUTER_JSON received chars=${decodedDatas.length} (payload omitted)")
             val dataJson = jsonMapper.readValue(decodedDatas, HydraxData::class.java)
 
             val infoSlug = dataJson.slug ?: slug
@@ -601,7 +619,7 @@ open class AbyssExtractor : ExtractorApi() {
             cipher.init(Cipher.DECRYPT_MODE, secretKey, ivSpec)
 
             val decryptedText = String(cipher.doFinal(mediaStr.toByteArray(Charsets.ISO_8859_1)), Charsets.UTF_8)
-            logHydraxPayload("H3_DECRYPTED_JSON", decryptedText)
+            Log.d("HydraxProxy", "H3_DECRYPTED_JSON received chars=${decryptedText.length} (payload omitted)")
             val mediaJson = jsonMapper.readValue(decryptedText, HydraxMedia::class.java)
 
             val mp4 = mediaJson.mp4
@@ -609,13 +627,28 @@ open class AbyssExtractor : ExtractorApi() {
             val firstDataByResolution = mp4?.firstDatas.orEmpty()
                 .mapNotNull { item -> item.resId?.let { it to item } }
                 .toMap()
-            Log.i("HydraxProxy", "H3_SOURCE_LIST count=${mp4Sources.size} labels=${mp4Sources.joinToString { it.label.orEmpty() }} firstDatas=${firstDataByResolution.size}")
+            Log.i(
+                "HydraxProxy",
+                "H3_SOURCE_LIST count=${mp4Sources.size} labels=${mp4Sources.joinToString { it.label.orEmpty() }} " +
+                    "firstDatas=${firstDataByResolution.size} domains=${mp4?.domains?.toString()?.take(1200) ?: "NONE"}"
+            )
 
             mp4Sources.forEach { src ->
                 val label = src.label ?: "Unknown"
                 val firstData = src.resId?.let { firstDataByResolution[it] }
                 val path = src.path.orEmpty()
                 val baseUrl = src.url.orEmpty()
+                val fdUrl = firstData?.url.orEmpty()
+                val safeFd = safeUrlForLog(fdUrl)
+                val safeBase = safeUrlForLog(baseUrl)
+                Log.i(
+                    "HydraxProxy",
+                    "H3_SOURCE_META label=$label resId=${src.resId} size=${src.size} " +
+                        "sourcePartSize=${src.partSize} path=${src.path.orEmpty().take(500)} " +
+                        "base=${safeBase} subPresent=${!src.sub.isNullOrBlank()} " +
+                        "firstSize=${firstData?.size} firstPartSize=${firstData?.partSize} " +
+                        "firstUrl=${safeFd}"
+                )
                 // Pada respons Hydrax terbaru, sources hanya berisi metadata resolusi;
                 // URL stream lengkap berada di mp4.fristDatas dan dipasangkan lewat res_id.
                 val srcUrl = firstData?.url?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
@@ -649,7 +682,9 @@ open class AbyssExtractor : ExtractorApi() {
                     Log.i(
                         "HydraxProxy",
                         "H3_SOURCE_REGISTER label=$label resId=${src.resId} codec=${firstData?.codec ?: src.codec.orEmpty()} " +
-                            "virtualTotal=${firstData?.size ?: src.size ?: "UNKNOWN"} sourceId=$sourceId"
+                            "virtualTotal=${firstData?.size ?: src.size ?: "UNKNOWN"} " +
+                            "firstPartSize=${firstData?.partSize ?: "UNKNOWN"} sourcePartSize=${src.partSize ?: "UNKNOWN"} " +
+                            "streamUrl=${safeUrlForLog(srcUrl)} sourceId=$sourceId"
                     )
 
                     callback(
@@ -670,10 +705,15 @@ open class AbyssExtractor : ExtractorApi() {
         }
     }
 
-    private fun logHydraxPayload(tag: String, payload: String) {
-        // Android logcat membatasi panjang satu baris; pecah agar struktur JSON tidak terpotong.
-        payload.chunked(2500).forEachIndexed { index, chunk ->
-            Log.d("HydraxProxy", "$tag part=${index + 1} data=$chunk")
+    private fun safeUrlForLog(value: String): String {
+        if (value.isBlank()) return "EMPTY"
+        return try {
+            val uri = URI(value)
+            val host = uri.host ?: "unknown-host"
+            val path = uri.path.orEmpty().take(500)
+            "$host$path" // query/fragment sengaja tidak dicatat karena dapat berisi token.
+        } catch (_: Exception) {
+            "INVALID_URL"
         }
     }
 
