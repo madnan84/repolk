@@ -378,54 +378,109 @@ object HydraxProxy {
             response = proxyClient.newCall(request).execute()
             val timeTaken = System.currentTimeMillis() - startTime
 
-            val code = response.code
-            val contentRange = response.header("Content-Range") ?: "Kosong"
-            val contentLength = response.header("Content-Length") ?: "Kosong"
-            var translatedContentRange: String? = null
+            val upstreamCode = response.code
+            val upstreamContentRange = response.header("Content-Range").orEmpty()
+            val upstreamContentLength = response.header("Content-Length")?.toLongOrNull()
+            val expectedBodyLength = localEnd - reqStart + 1L
+            val upstreamBody = response.body.byteStream()
 
-            if (code == 206 && contentRange != "Kosong") {
-                try {
-                    val match = Regex("(?i)^bytes\\s+(\\d+)-(\\d+)/(\\d+)$").find(contentRange)
-                    val physicalStart = match?.groupValues?.getOrNull(1)?.toLongOrNull()
-                    val physicalEnd = match?.groupValues?.getOrNull(2)?.toLongOrNull()
-                    if (physicalStart != null && physicalEnd != null) {
-                        translatedContentRange =
-                            "bytes $physicalStart-$physicalEnd/${partMap.virtualTotalSize}"
-                    }
-                } catch (e: Exception) {
-                    Log.w("HydraxProxy", "[$clientId] contentRangeTranslateFailed: ${e.message}")
+            // Beberapa CDN mengabaikan Range dan mengirim 200 + file penuh.
+            // Untuk seek, buang byte sebelum reqStart lalu ubah respons lokal
+            // menjadi 206 agar ExoPlayer menerima posisi byte yang benar.
+            val synthesizePartial = upstreamCode == 200
+            if (upstreamCode !in setOf(200, 206)) {
+                Log.w(
+                    "HydraxProxy",
+                    "[$clientId] upstreamRejected sourceId=$sourceId status=$upstreamCode " +
+                        "range=$serverRangeHeader"
+                )
+            }
+
+            if (upstreamCode == 206) {
+                val match = Regex("(?i)^bytes\\s+(\\d+)-(\\d+)/(\\d+)$")
+                    .find(upstreamContentRange)
+                val actualStart = match?.groupValues?.getOrNull(1)?.toLongOrNull()
+                val actualEnd = match?.groupValues?.getOrNull(2)?.toLongOrNull()
+                if (actualStart == null || actualEnd == null || actualStart != reqStart || actualEnd < reqStart) {
+                    Log.e(
+                        "HydraxProxy",
+                        "[$clientId] invalidUpstreamRange sourceId=$sourceId " +
+                            "requested=$serverRangeHeader received=$upstreamContentRange"
+                    )
+                    output.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    output.flush()
+                    return
                 }
+            } else if (upstreamCode == 200) {
+                var remainingToSkip = reqStart
+                while (remainingToSkip > 0L) {
+                    val skipped = upstreamBody.skip(remainingToSkip)
+                    if (skipped > 0L) {
+                        remainingToSkip -= skipped
+                    } else {
+                        val one = upstreamBody.read()
+                        if (one == -1) break
+                        remainingToSkip--
+                    }
+                }
+                if (remainingToSkip != 0L) {
+                    Log.e(
+                        "HydraxProxy",
+                        "[$clientId] upstreamTooShort sourceId=$sourceId " +
+                            "cannotSkip=$remainingToSkip requestedOffset=$reqStart"
+                    )
+                    output.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    output.flush()
+                    return
+                }
+            }
+
+            val clientCode = if (synthesizePartial) 206 else upstreamCode
+            val clientMessage = if (synthesizePartial) "Partial Content" else response.message
+            val translatedContentRange = when {
+                synthesizePartial -> "bytes $reqStart-$localEnd/${partMap.virtualTotalSize}"
+                upstreamCode == 206 -> upstreamContentRange
+                else -> null
+            }
+            val clientContentLength = when {
+                synthesizePartial -> expectedBodyLength
+                upstreamCode == 206 -> upstreamContentLength
+                else -> upstreamContentLength
             }
 
             Log.i(
                 "HydraxProxy",
-                "[$clientId] upstreamStatus=$code sourceId=$sourceId " +
-                    "physicalRange=$contentRange virtualRange=${translatedContentRange ?: "NONE"} " +
-                    "virtualTotal=${partMap.virtualTotalSize} timeMs=$timeTaken contentLength=$contentLength"
+                "[$clientId] upstreamStatus=$upstreamCode clientStatus=$clientCode " +
+                    "physicalRange=$upstreamContentRange virtualRange=${translatedContentRange ?: "NONE"} " +
+                    "virtualTotal=${partMap.virtualTotalSize} timeMs=$timeTaken " +
+                    "contentLength=${upstreamContentLength ?: "UNKNOWN"}"
             )
 
-            output.write("HTTP/1.1 $code ${response.message}\r\n".toByteArray())
+            output.write("HTTP/1.1 $clientCode $clientMessage\r\n".toByteArray())
             for ((key, value) in response.headers) {
                 if (key.equals("transfer-encoding", true) ||
                     key.equals("content-encoding", true) ||
                     key.equals("connection", true) ||
-                    key.equals("content-range", true)) continue
+                    key.equals("content-range", true) ||
+                    key.equals("content-length", true)) continue
                 output.write("$key: $value\r\n".toByteArray())
             }
-
-            if (code == 206 && translatedContentRange != null) {
+            if (translatedContentRange != null) {
                 output.write("Content-Range: $translatedContentRange\r\n".toByteArray())
+                output.write("Accept-Ranges: bytes\r\n".toByteArray())
             }
-
+            if (clientContentLength != null) {
+                output.write("Content-Length: $clientContentLength\r\n".toByteArray())
+            }
             output.write("Connection: close\r\n\r\n".toByteArray())
             output.flush()
 
-            if (!response.isSuccessful) {
-                Log.w("HydraxProxy", "[$clientId] [!] Hydrax Error $code. Memutus body stream.")
+            if (upstreamCode !in setOf(200, 206)) {
+                Log.w("HydraxProxy", "[$clientId] Hydrax HTTP $upstreamCode; body tidak diteruskan.")
                 return
             }
 
-            val inputStream = response.body.byteStream()
+            val inputStream = upstreamBody
 
             val keyBytes = keyHex.toByteArray(Charsets.UTF_8)
             val secretKey = SecretKeySpec(keyBytes, "AES")
@@ -442,21 +497,40 @@ object HydraxProxy {
 
             var offset = reqStart
             var totalSent = 0L
+            var remainingToSend = if (synthesizePartial || upstreamCode == 206) {
+                expectedBodyLength
+            } else {
+                Long.MAX_VALUE
+            }
             val buffer = ByteArray(32768)
-            var bytesRead: Int
+            while (remainingToSend > 0L) {
+                val wanted = minOf(buffer.size.toLong(), remainingToSend).toInt()
+                val bytesRead = inputStream.read(buffer, 0, wanted)
+                if (bytesRead == -1) break
 
-            while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-                if (offset < 65536) {
-                    val n = minOf(bytesRead.toLong(), 65536L - offset).toInt()
-                    val decrypted = cipher.update(buffer, 0, n)
-                    if (decrypted != null) output.write(decrypted)
-                    if (n < bytesRead) output.write(buffer, n, bytesRead - n)
+                if (offset < 65536L) {
+                    val decryptLength = minOf(bytesRead.toLong(), 65536L - offset).toInt()
+                    if (decryptLength > 0) {
+                        val decrypted = cipher.update(buffer, 0, decryptLength)
+                        if (decrypted != null) output.write(decrypted)
+                    }
+                    if (decryptLength < bytesRead) {
+                        output.write(buffer, decryptLength, bytesRead - decryptLength)
+                    }
                 } else {
                     output.write(buffer, 0, bytesRead)
                 }
                 offset += bytesRead
                 totalSent += bytesRead
+                remainingToSend -= bytesRead
                 output.flush()
+            }
+            if (remainingToSend > 0L && remainingToSend != Long.MAX_VALUE) {
+                Log.e(
+                    "HydraxProxy",
+                    "[$clientId] upstreamBodyTruncated sourceId=$sourceId " +
+                        "sent=$totalSent expected=$expectedBodyLength missing=$remainingToSend"
+                )
             }
             val finalTime = (System.currentTimeMillis() - startTime - timeTaken) / 1000.0
             val kbps = if (finalTime > 0) (totalSent / 1024.0) / finalTime else 0.0
