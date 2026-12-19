@@ -10,6 +10,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import okhttp3.Interceptor
 import org.jsoup.nodes.Element
+import org.jsoup.nodes.Document
 import java.net.URI
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
@@ -94,6 +95,71 @@ class LayarKacaProvider : MainAPI() {
     // =========================================================================
     // RC4 DECRYPT
     // =========================================================================
+    /**
+     * Collect player payloads without depending on one exact LK21 DOM layout.
+     * LK21 has used both #player-list/#player-select and class/data-attribute
+     * variants. Read each possible attribute independently so a placeholder
+     * data-url (for example "#") cannot hide a valid href/value fallback.
+     */
+    private fun extractPlayerPayloads(document: Document): List<String> {
+        val result = linkedSetOf<String>()
+        val playerAttributeNames = listOf(
+            "data-url", "data-src", "data-embed", "data-link", "data-iframe",
+            "data-player", "href", "value", "src"
+        )
+        val playerElementSelector =
+            "a, option, [data-url], [data-src], [data-embed], [data-link], [data-iframe], [data-player]"
+
+        fun isPlayerContext(element: Element): Boolean {
+            fun hasPlayerMarker(node: Element): Boolean {
+                val marker = (node.id() + " " + node.className()).lowercase()
+                return listOf("player", "source", "server", "video").any { marker.contains(it) } ||
+                    node.hasAttr("data-player")
+            }
+            return hasPlayerMarker(element) || element.parents().any { hasPlayerMarker(it) }
+        }
+
+        fun isUsablePayload(value: String): Boolean {
+            val candidate = value.trim()
+            if (candidate.isEmpty() || candidate == "#" || candidate.startsWith("javascript:", true) ||
+                candidate.equals("about:blank", true)) return false
+            if (candidate.startsWith("http://", true) || candidate.startsWith("https://", true) ||
+                candidate.startsWith("//")) return true
+            // Player values may be RC4-encrypted Base64 rather than a URL.
+            return candidate.length >= 16 && candidate.matches(Regex("[A-Za-z0-9+/=_-]+"))
+        }
+
+        // Keep the known selectors first to preserve the site's current order.
+        document.select("ul#player-list li a, select#player-select option").forEach { element ->
+            playerAttributeNames.forEach { attr ->
+                val value = element.attr(attr).trim()
+                if (isUsablePayload(value)) result.add(value)
+            }
+        }
+
+        // Fallback for renamed IDs/classes and data-* based player controls.
+        document.select(playerElementSelector).forEach { element ->
+            val inPlayerContext = isPlayerContext(element)
+            playerAttributeNames.forEach { attr ->
+                val value = element.attr(attr).trim()
+                if (!isUsablePayload(value)) return@forEach
+
+                val isKnownPlayerUrl = value.contains("/iframe3/", true) ||
+                    value.contains("/iframe/", true) ||
+                    value.contains("videonode.de", true) ||
+                    value.contains("playcdn", true) ||
+                    value.contains("turbovip", true) ||
+                    value.contains("hydrax", true) ||
+                    value.contains("abyss", true) ||
+                    value.contains("hownetwork", true) ||
+                    value.contains("cast", true)
+
+                if (inPlayerContext || isKnownPlayerUrl) result.add(value)
+            }
+        }
+        return result.toList()
+    }
+
     private fun decryptRC4(key: String, encryptedBase64: String): String {
         return try {
             val cipher = android.util.Base64.decode(encryptedBase64, android.util.Base64.DEFAULT)
@@ -985,16 +1051,13 @@ class LayarKacaProvider : MainAPI() {
             document = app.get(currentUrl).document
         }
 
-        val playerLinks = (
-            document.select("ul#player-list li a").mapNotNull {
-                it.attr("data-url").ifBlank { it.attr("href") }.takeIf { u -> u.isNotBlank() && u != "#" }
-            } +
-            document.select("select#player-select option").mapNotNull {
-                it.attr("value").takeIf { u -> u.isNotBlank() && u != "#" }
-            }
-        ).distinct()
+        val playerLinks = extractPlayerPayloads(document)
 
-        Log.d(DEBUG_TAG, "loadLinks page=$currentUrl players=${playerLinks.size}")
+        Log.d(
+            DEBUG_TAG,
+            "loadLinks page=$currentUrl players=${playerLinks.size} " +
+                "playerContainers=${document.select("[id*=player], [class*=player], [id*=source], [class*=source], [id*=server], [class*=server]").size}"
+        )
         playerLinks.forEachIndexed { index, raw ->
             Log.d(DEBUG_TAG, "rawPlayer[$index]=$raw")
         }
