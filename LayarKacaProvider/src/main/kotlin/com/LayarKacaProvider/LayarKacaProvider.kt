@@ -952,7 +952,7 @@ class LayarKacaProvider : MainAPI() {
                     if (plot.isNotBlank()) {
                         append("\n")
                         append("────────────────────")
-                        append("\n")
+                        append("\n\n")
                         append(plot)
                     }
                 }
