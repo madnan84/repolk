@@ -55,15 +55,27 @@ data class HydraxMedia(
 )
 
 data class HydraxMp4(
-    @JsonProperty("sources") val sources: List<HydraxSource>? = null
+    @JsonProperty("sources") val sources: List<HydraxSource>? = null,
+    // Hydrax menyimpan URL final untuk tiap resolusi di properti bernama "fristDatas".
+    @JsonProperty("fristDatas") val firstDatas: List<HydraxFirstData>? = null
 )
 
 data class HydraxSource(
     @JsonProperty("label") val label: String? = null,
+    @JsonProperty("res_id") val resId: Int? = null,
     @JsonProperty("codec") val codec: String? = null,
     @JsonProperty("path") val path: String? = null,
     @JsonProperty("url") val url: String? = null,
-    @JsonProperty("size") val size: Long? = null
+    @JsonProperty("size") val size: Long? = null,
+    @JsonProperty("status") val status: Boolean? = null
+)
+
+data class HydraxFirstData(
+    @JsonProperty("res_id") val resId: Int? = null,
+    @JsonProperty("size") val size: Long? = null,
+    @JsonProperty("codec") val codec: String? = null,
+    @JsonProperty("url") val url: String? = null,
+    @JsonProperty("partSize") val partSize: Long? = null
 )
 
 data class HowNetworkResponse(
@@ -578,25 +590,35 @@ open class AbyssExtractor : ExtractorApi() {
             logHydraxPayload("H3_DECRYPTED_JSON", decryptedText)
             val mediaJson = jsonMapper.readValue(decryptedText, HydraxMedia::class.java)
 
-            val mp4Sources = mediaJson.mp4?.sources.orEmpty()
-            Log.i("HydraxProxy", "H3_SOURCE_LIST count=${mp4Sources.size} labels=${mp4Sources.joinToString { it.label.orEmpty() }}")
+            val mp4 = mediaJson.mp4
+            val mp4Sources = mp4?.sources.orEmpty()
+            val firstDataByResolution = mp4?.firstDatas.orEmpty()
+                .mapNotNull { item -> item.resId?.let { it to item } }
+                .toMap()
+            Log.i("HydraxProxy", "H3_SOURCE_LIST count=${mp4Sources.size} labels=${mp4Sources.joinToString { it.label.orEmpty() }} firstDatas=${firstDataByResolution.size}")
 
             mp4Sources.forEach { src ->
                 val label = src.label ?: "Unknown"
+                val firstData = src.resId?.let { firstDataByResolution[it] }
                 val path = src.path.orEmpty()
                 val baseUrl = src.url.orEmpty()
-                // Hydrax responses are not uniform: some entries provide base+path,
-                // while others provide a complete URL in either field.
-                val srcUrl = when {
-                    path.startsWith("https://") || path.startsWith("http://") -> path
-                    baseUrl.startsWith("https://") || baseUrl.startsWith("http://") ->
-                        if (path.isNotBlank()) "${baseUrl.trimEnd('/')}/${path.trimStart('/')}" else baseUrl
-                    else -> ""
-                }
+                // Pada respons Hydrax terbaru, sources hanya berisi metadata resolusi;
+                // URL stream lengkap berada di mp4.fristDatas dan dipasangkan lewat res_id.
+                val srcUrl = firstData?.url?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+                    ?: when {
+                        path.startsWith("https://") || path.startsWith("http://") -> path
+                        baseUrl.startsWith("https://") || baseUrl.startsWith("http://") ->
+                            if (path.isNotBlank()) "${baseUrl.trimEnd('/')}/${path.trimStart('/')}" else baseUrl
+                        else -> ""
+                    }
 
-                if (srcUrl.isNotBlank()) {
-
-                    val filename = path.substringAfterLast("/")
+                if (srcUrl.isNotBlank() && src.status != false) {
+                    val filename = try {
+                        URI(srcUrl).path.substringAfterLast("/")
+                    } catch (_: Exception) {
+                        path.substringAfterLast("/")
+                    }
+                    if (filename.isBlank()) return@forEach
                     val fnHash = MessageDigest.getInstance("MD5").digest(filename.toByteArray(Charsets.UTF_8))
                     val fnKeyHex = fnHash.joinToString("") { "%02x".format(it) }
                     val sourceId = HydraxProxy.sourceId(srcUrl)
@@ -604,14 +626,14 @@ open class AbyssExtractor : ExtractorApi() {
                     HydraxProxy.start()
 
                     val encodedUrl = Base64.encodeToString(srcUrl.toByteArray(), Base64.URL_SAFE or Base64.NO_WRAP)
-                    val sizeParam = src.size?.takeIf { it > 0L }?.toString().orEmpty()
+                    val sizeParam = (firstData?.size ?: src.size)?.takeIf { it > 0L }?.toString().orEmpty()
                     val localProxyUrl =
                         "http://127.0.0.1:${HydraxProxy.port}/?url=$encodedUrl" +
                             "&key=$fnKeyHex&size=$sizeParam&sid=$sourceId"
                     Log.i(
                         "HydraxProxy",
-                        "H3_SOURCE_REGISTER label=$label codec=${src.codec.orEmpty()} " +
-                            "virtualTotal=${src.size ?: "UNKNOWN"} sourceId=$sourceId"
+                        "H3_SOURCE_REGISTER label=$label resId=${src.resId} codec=${firstData?.codec ?: src.codec.orEmpty()} " +
+                            "virtualTotal=${firstData?.size ?: src.size ?: "UNKNOWN"} sourceId=$sourceId"
                     )
 
                     callback(
