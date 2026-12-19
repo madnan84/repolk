@@ -135,13 +135,11 @@ object HydraxProxy {
     private var serverSocket: ServerSocket? = null
 
     private data class PartMap(
-        val partSizes: List<Long>,
-        val cumulativeStarts: List<Long>,
-        val virtualTotalSize: Long
+        val virtualTotalSize: Long,
+        val maxRangeSize: Long
     )
 
     private val partMapCache = ConcurrentHashMap<String, PartMap>()
-    private const val MAX_DISCOVERY_PARTS = 32
 
     private val proxyClient by lazy {
         app.baseClient.newBuilder()
@@ -160,112 +158,61 @@ object HydraxProxy {
             .take(6)
             .joinToString("") { "%02x".format(it) }
 
-    private fun physicalPartUrl(realUrl: String, partIndex: Int): String =
-        if (partIndex == 0) realUrl else "$realUrl$partIndex"
-
+    /**
+     * Hydrax fristDatas mengembalikan satu URL final untuk satu resolusi.
+     * partSize dipakai sebagai batas byte per request Range, bukan sebagai
+     * petunjuk untuk menambahkan nomor segmen ke URL.
+     */
     private fun discoverPartMap(
         realUrl: String,
         expectedVirtualSize: Long?,
+        maxRangeSize: Long,
         sourceId: String
     ): PartMap? {
-        val sizes = mutableListOf<Long>()
-        var total = 0L
+        val probe = Request.Builder()
+            .url(realUrl)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .header("Referer", "https://abyssplayer.com/")
+            .header("Origin", "https://abyssplayer.com")
+            .header("Accept-Encoding", "identity")
+            .header("Range", "bytes=0-0")
+            .build()
 
-        for (partIndex in 0 until MAX_DISCOVERY_PARTS) {
-            val probe = Request.Builder()
-                .url(physicalPartUrl(realUrl, partIndex))
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                .header("Referer", "https://abyssplayer.com/")
-                .header("Origin", "https://abyssplayer.com")
-                .header("Accept-Encoding", "identity")
-                .header("Range", "bytes=0-0")
-                .build()
-
-            val partSize = try {
-                proxyClient.newCall(probe).execute().use { probeResponse ->
-                    if (probeResponse.code !in 200..299) {
-                        if (expectedVirtualSize == null && sizes.isNotEmpty() &&
-                            probeResponse.code in setOf(404, 416)
-                        ) {
-                            null
-                        } else {
-                            Log.e(
-                                "HydraxProxy",
-                                "sourceMapFailed sourceId=$sourceId part=$partIndex " +
-                                    "status=${probeResponse.code}"
-                            )
-                            return null
-                        }
-                    } else {
-                        val physicalRange = probeResponse.header("Content-Range").orEmpty()
-                        Regex("(?i)^bytes\\s+\\d+-\\d+/(\\d+)$")
-                            .find(physicalRange)?.groupValues?.getOrNull(1)?.toLongOrNull()
-                            ?: if (probeResponse.code == 200) {
-                                probeResponse.header("Content-Length")?.toLongOrNull()
-                            } else {
-                                null
-                            }
-                    }
+        val discoveredSize = try {
+            proxyClient.newCall(probe).execute().use { response ->
+                if (response.code !in 200..299) {
+                    Log.e("HydraxProxy", "sourceProbeFailed sourceId=$sourceId status=${response.code}")
+                    return null
                 }
-            } catch (e: Exception) {
-                Log.e(
-                    "HydraxProxy",
-                    "sourceMapFailed sourceId=$sourceId part=$partIndex " +
-                        "error=${e.javaClass.simpleName}"
-                )
-                return null
+                val contentRange = response.header("Content-Range").orEmpty()
+                Regex("(?i)^bytes\\s+\\d+-\\d+/(\\d+)$")
+                    .find(contentRange)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                    ?: response.header("Content-Length")?.toLongOrNull()
             }
-
-            if (partSize == null) {
-                if (expectedVirtualSize == null && sizes.isNotEmpty()) break
-                Log.e("HydraxProxy", "sourceMapFailed sourceId=$sourceId reason=part_size_missing")
-                return null
-            }
-            if (partSize <= 0L) {
-                Log.e("HydraxProxy", "sourceMapFailed sourceId=$sourceId reason=invalid_part_size")
-                return null
-            }
-
-            sizes.add(partSize)
-            total += partSize
-
-            if (expectedVirtualSize != null) {
-                when {
-                    total == expectedVirtualSize -> break
-                    total > expectedVirtualSize -> {
-                        Log.e(
-                            "HydraxProxy",
-                            "sourceMapFailed sourceId=$sourceId reason=parts_exceed_metadata " +
-                                "sum=$total expected=$expectedVirtualSize"
-                        )
-                        return null
-                    }
-                }
-            }
-        }
-
-        if (sizes.isEmpty()) return null
-        if (expectedVirtualSize != null && total != expectedVirtualSize) {
-            Log.e(
-                "HydraxProxy",
-                "sourceMapFailed sourceId=$sourceId reason=metadata_not_reached " +
-                    "sum=$total expected=$expectedVirtualSize"
-            )
+        } catch (e: Exception) {
+            Log.e("HydraxProxy", "sourceProbeFailed sourceId=$sourceId error=${e.javaClass.simpleName}")
             return null
         }
 
-        val virtualTotal = expectedVirtualSize ?: total
-        val starts = ArrayList<Long>(sizes.size)
-        var cumulative = 0L
-        sizes.forEach { size ->
-            starts.add(cumulative)
-            cumulative += size
+        val totalSize = expectedVirtualSize ?: discoveredSize
+        if (totalSize == null || totalSize <= 0L) {
+            Log.e("HydraxProxy", "sourceMapFailed sourceId=$sourceId reason=total_size_missing")
+            return null
         }
-        val map = PartMap(sizes.toList(), starts, virtualTotal)
+        if (discoveredSize != null && expectedVirtualSize != null &&
+            discoveredSize != expectedVirtualSize && discoveredSize > 1L
+        ) {
+            Log.w(
+                "HydraxProxy",
+                "sourceSizeMismatch sourceId=$sourceId metadata=$expectedVirtualSize probe=$discoveredSize"
+            )
+        }
+
+        val map = PartMap(totalSize, maxRangeSize.coerceAtLeast(1L))
         Log.i(
             "HydraxProxy",
-            "sourceMap sourceId=$sourceId virtualTotal=${map.virtualTotalSize} " +
-                "partCount=${map.partSizes.size} partSizes=${map.partSizes}"
+            "sourceMap sourceId=$sourceId mode=single_url_range " +
+                "virtualTotal=${map.virtualTotalSize} maxRange=${map.maxRangeSize}"
         )
         return map
     }
@@ -273,6 +220,7 @@ object HydraxProxy {
     private fun getPartMap(
         realUrl: String,
         expectedVirtualSize: Long?,
+        maxRangeSize: Long,
         sourceId: String
     ): PartMap? {
         partMapCache[realUrl]?.let { return it }
@@ -280,6 +228,7 @@ object HydraxProxy {
             partMapCache[realUrl] ?: discoverPartMap(
                 realUrl,
                 expectedVirtualSize,
+                maxRangeSize,
                 sourceId
             )?.also { partMapCache[realUrl] = it }
         }
@@ -297,7 +246,7 @@ object HydraxProxy {
     }
 
     fun start() {
-        Log.i("HydraxProxy", "H3_DYNAMIC_MULTIPART_BUILD=20260901_H3_V1")
+        Log.i("HydraxProxy", "H3_SINGLE_URL_RANGE_BUILD=20261220_V1")
         if (isRunning) return
         try {
             serverSocket = ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
@@ -353,6 +302,7 @@ object HydraxProxy {
             val keyHex = params["key"] ?: return
             val realUrl = String(Base64.decode(encodedUrl, Base64.URL_SAFE))
             val expectedVirtualSize = params["size"]?.toLongOrNull()?.takeIf { it > 0L }
+            val maxRangeSize = params["chunk"]?.toLongOrNull()?.takeIf { it > 0L } ?: (8L * 1024L * 1024L)
             val sourceId = params["sid"]?.takeIf { it.matches(Regex("[a-fA-F0-9]{12}")) }
                 ?: HydraxProxy.sourceId(realUrl)
 
@@ -373,7 +323,7 @@ object HydraxProxy {
             val reqEnd = requestedRange?.getOrNull(1)?.toLongOrNull()
             Log.i("HydraxProxy", "[$clientId] [->] EXO MINTA RANGE : ${rangeHeader ?: "FULL (bytes=0-)"}")
 
-            val partMap = getPartMap(realUrl, expectedVirtualSize, sourceId)
+            val partMap = getPartMap(realUrl, expectedVirtualSize, maxRangeSize, sourceId)
             if (partMap == null) {
                 Log.e("HydraxProxy", "[$clientId] sourceMapUnavailable sourceId=$sourceId")
                 output.write("HTTP/1.1 503 Service Unavailable\r\n".toByteArray())
@@ -393,29 +343,21 @@ object HydraxProxy {
                 return
             }
 
-            val partIndex = partMap.cumulativeStarts.indices.firstOrNull { index ->
-                val start = partMap.cumulativeStarts[index]
-                reqStart >= start && reqStart < start + partMap.partSizes[index]
-            }
-            if (partIndex == null) {
-                Log.e("HydraxProxy", "[$clientId] sourceMapGap sourceId=$sourceId globalStart=$reqStart")
-                writeRangeNotSatisfiable(output, partMap.virtualTotalSize)
-                return
-            }
-
-            val partStart = partMap.cumulativeStarts[partIndex]
-            val partSize = partMap.partSizes[partIndex]
-            val localOffset = reqStart - partStart
-            val requestedLocalEnd = reqEnd?.minus(partStart)
-            val localEnd = minOf(partSize - 1L, requestedLocalEnd ?: (partSize - 1L))
-
-            val targetUrl = physicalPartUrl(realUrl, partIndex)
+            // Seluruh file berada di satu URL final. Batasi panjang request Range
+            // agar CDN tidak diminta mengirim satu respons multi-gigabyte.
+            val localOffset = reqStart
+            val requestedEnd = reqEnd ?: (reqStart + partMap.maxRangeSize - 1L)
+            val localEnd = minOf(
+                partMap.virtualTotalSize - 1L,
+                requestedEnd,
+                reqStart + partMap.maxRangeSize - 1L
+            )
+            val targetUrl = realUrl
             val serverRangeHeader = "bytes=$localOffset-$localEnd"
             Log.i(
                 "HydraxProxy",
-                "[$clientId] H3_MAP globalStart=$reqStart sourceId=$sourceId " +
-                    "mappedPart=$partIndex partStart=$partStart localOffset=$localOffset " +
-                    "virtualTotal=${partMap.virtualTotalSize}"
+                "[$clientId] H3_RANGE sourceId=$sourceId urlMode=single " +
+                    "range=$serverRangeHeader virtualTotal=${partMap.virtualTotalSize}"
             )
 
             val request = Request.Builder()
@@ -447,10 +389,8 @@ object HydraxProxy {
                     val physicalStart = match?.groupValues?.getOrNull(1)?.toLongOrNull()
                     val physicalEnd = match?.groupValues?.getOrNull(2)?.toLongOrNull()
                     if (physicalStart != null && physicalEnd != null) {
-                        val globalStart = partStart + physicalStart
-                        val globalEnd = partStart + physicalEnd
                         translatedContentRange =
-                            "bytes $globalStart-$globalEnd/${partMap.virtualTotalSize}"
+                            "bytes $physicalStart-$physicalEnd/${partMap.virtualTotalSize}"
                     }
                 } catch (e: Exception) {
                     Log.w("HydraxProxy", "[$clientId] contentRangeTranslateFailed: ${e.message}")
@@ -627,9 +567,11 @@ open class AbyssExtractor : ExtractorApi() {
 
                     val encodedUrl = Base64.encodeToString(srcUrl.toByteArray(), Base64.URL_SAFE or Base64.NO_WRAP)
                     val sizeParam = (firstData?.size ?: src.size)?.takeIf { it > 0L }?.toString().orEmpty()
+                    val chunkParam = firstData?.partSize?.takeIf { it > 0L }?.toString()
+                        ?: (8L * 1024L * 1024L).toString()
                     val localProxyUrl =
                         "http://127.0.0.1:${HydraxProxy.port}/?url=$encodedUrl" +
-                            "&key=$fnKeyHex&size=$sizeParam&sid=$sourceId"
+                            "&key=$fnKeyHex&size=$sizeParam&chunk=$chunkParam&sid=$sourceId"
                     Log.i(
                         "HydraxProxy",
                         "H3_SOURCE_REGISTER label=$label resId=${src.resId} codec=${firstData?.codec ?: src.codec.orEmpty()} " +
