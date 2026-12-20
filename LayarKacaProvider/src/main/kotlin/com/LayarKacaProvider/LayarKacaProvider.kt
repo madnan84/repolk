@@ -380,13 +380,24 @@ class LayarKacaProvider : MainAPI() {
         var document = response.document
         if (document.title().contains("Loading", true) || document.select("#loading").isNotEmpty()) {
             val path = try { URI(cleanUrl).path } catch (_: Exception) { "" }
-            cleanUrl = if (path.contains("season") || path.contains("episode")) "https://series.lk21.de$path" else "$mainUrl$path"
+            cleanUrl = "$mainUrl$path"
             response = app.get(cleanUrl)
             document = response.document
         }
-        val rawTitle = document.select("h1.entry-title, h1.page-title, div.movie-info h1").text().trim()
-        val title = getCleanTitle(rawTitle)
-        val plot = document.select("div.synopsis, div.entry-content p").text().trim()
+        val seriesRedirectBtn = document.select("a:contains(Buka Sekarang), a.btn:contains(Nontondrama), a[href*='nontondrama'], a[href*='series']").first()
+        if (seriesRedirectBtn != null) {
+            val nextHref = seriesRedirectBtn.attr("href").trim()
+            if (nextHref.isNotEmpty() && !nextHref.startsWith("#")) {
+                cleanUrl = fixUrl(nextHref)
+                response = app.get(cleanUrl)
+                document = response.document
+            }
+        }
+        val rawTitle = document.select("h1.entry-title, h1.page-title, div.movie-info h1, h1").text().trim()
+            .ifEmpty { document.select("meta[property='og:title']").attr("content").trim() }
+        val title = getCleanTitle(rawTitle).ifEmpty { rawTitle.ifEmpty { "Untitled" } }
+        val plot = document.select("div.synopsis, div.entry-content p, [itemprop='description']").text().trim()
+            .ifEmpty { document.select("meta[name='description']").attr("content").trim() }
         val fallbackPoster = fixPosterUrl(document.select("meta[property='og:image']").attr("content").ifEmpty { document.select("div.poster img").attr("src") })
         val detailScope = document.selectFirst("div.movie-info, div.detail, div.info-wrapper, main section:not([class*=related]):not([class*=widget])")
         val ratingValue = ratingCacheKey(url)?.let { posterRatingCache[it] } ?: extractDetailRating(document, detailScope)
@@ -406,6 +417,20 @@ class LayarKacaProvider : MainAPI() {
                 episodes.add(newEpisode(fixUrl(slugs[i])) {
                     this.name = titles.getOrNull(i) ?: "Episode ${i + 1}"; this.season = sNos.getOrNull(i); this.episode = epNos.getOrNull(i); this.posterUrl = fallbackPoster
                 })
+            }
+        }
+        if (episodes.isEmpty()) {
+            document.select("ul.episodes li a, div.mob-list-eps a, .episode-list a, a[href*='episode'], a[href*='season']").forEach { epEl ->
+                val epHref = epEl.attr("href").trim()
+                if (epHref.isNotBlank() && !epHref.startsWith("#")) {
+                    val epText = epEl.text().trim().ifEmpty { "Episode ${episodes.size + 1}" }
+                    val epNum = Regex("(?i)(?:ep(?:isode)?|eps)\s*(\d+)").find(epText)?.groupValues?.get(1)?.toIntOrNull()
+                    episodes.add(newEpisode(fixUrl(epHref)) {
+                        this.name = epText
+                        this.episode = epNum
+                        this.posterUrl = fallbackPoster
+                    })
+                }
             }
         }
         val movieRecommendations = if (episodes.isEmpty() && recommendations.isEmpty()) {
