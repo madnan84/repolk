@@ -58,7 +58,6 @@ data class HydraxMedia(
 data class HydraxMp4(
     @JsonProperty("sources") val sources: List<HydraxSource>? = null,
     @JsonProperty("domains") val domains: JsonNode? = null,
-    // Hydrax menyimpan URL final untuk tiap resolusi di properti bernama "fristDatas".
     @JsonProperty("fristDatas") val firstDatas: List<HydraxFirstData>? = null
 )
 
@@ -131,7 +130,7 @@ data class CastSource(
 )
 
 // =========================================================================
-// MESIN SERVER PROXY LOKAL (OBAT ANTI-CRONET & BYPASS LIMIT 512MB HYDRAX)
+// MESIN SERVER PROXY LOKAL (OBAT ANTI-CRONET & BYPASS LIMIT HYDRAX)
 // =========================================================================
 object HydraxProxy {
     var port: Int = 0
@@ -139,16 +138,15 @@ object HydraxProxy {
     private var serverSocket: ServerSocket? = null
 
     private data class PartMap(
+        val partUrls: List<String>,
+        val partSizes: List<Long>,
+        val cumulativeStarts: List<Long>,
         val virtualTotalSize: Long,
-        val maxRangeSize: Long
+        val isSingleChunkOnly: Boolean
     )
 
     private val partMapCache = ConcurrentHashMap<String, PartMap>()
-
-    private fun safeUrlForProxyLog(value: String): String = try {
-        val uri = URI(value)
-        "${uri.host ?: "unknown-host"}${uri.path.orEmpty().take(500)}"
-    } catch (_: Exception) { "INVALID_URL" }
+    private const val MAX_DISCOVERY_PARTS = 32
 
     private val proxyClient by lazy {
         app.baseClient.newBuilder()
@@ -167,14 +165,12 @@ object HydraxProxy {
             .take(6)
             .joinToString("") { "%02x".format(it) }
 
-    private fun discoverPartMap(
-        realUrl: String,
-        expectedVirtualSize: Long?,
-        maxRangeSize: Long,
-        sourceId: String
-    ): PartMap? {
+    private fun physicalPartUrl(realUrl: String, partIndex: Int): String =
+        if (partIndex == 0) realUrl else "$realUrl$partIndex"
+
+    private fun probeRangeSize(targetUrl: String): Long? {
         val probe = Request.Builder()
-            .url(realUrl)
+            .url(targetUrl)
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
             .header("Referer", "https://abyssplayer.com/")
             .header("Origin", "https://abyssplayer.com")
@@ -182,64 +178,79 @@ object HydraxProxy {
             .header("Range", "bytes=0-0")
             .build()
 
-        val discoveredSize = try {
-            proxyClient.newCall(probe).execute().use { response ->
-                if (response.code !in 200..299) {
-                    Log.e("HydraxProxy", "sourceProbeFailed sourceId=$sourceId status=${response.code}")
-                    return null
-                }
-                val contentRange = response.header("Content-Range").orEmpty()
-                Log.i(
-                    "HydraxProxy",
-                    "sourceProbe sourceId=$sourceId status=${response.code} " +
-                        "host=${response.request.url.host} path=${response.request.url.encodedPath} " +
-                        "contentRange=$contentRange contentLength=${response.header("Content-Length") ?: "UNKNOWN"} " +
-                        "acceptRanges=${response.header("Accept-Ranges") ?: "UNKNOWN"}"
-                )
+        return try {
+            proxyClient.newCall(probe).execute().use { resp ->
+                if (resp.code !in 200..299) return null
+                val contentRange = resp.header("Content-Range").orEmpty()
                 Regex("(?i)^bytes\\s+\\d+-\\d+/(\\d+)$")
                     .find(contentRange)?.groupValues?.getOrNull(1)?.toLongOrNull()
-                    ?: response.header("Content-Length")?.toLongOrNull()
+                    ?: if (resp.code == 200) resp.header("Content-Length")?.toLongOrNull() else null
             }
-        } catch (e: Exception) {
-            Log.e("HydraxProxy", "sourceProbeFailed sourceId=$sourceId error=${e.javaClass.simpleName}")
-            return null
+        } catch (_: Exception) {
+            null
         }
+    }
 
-        val totalSize = expectedVirtualSize ?: discoveredSize
-        if (totalSize == null || totalSize <= 0L) {
-            Log.e("HydraxProxy", "sourceMapFailed sourceId=$sourceId reason=total_size_missing")
-            return null
-        }
-        if (discoveredSize != null && expectedVirtualSize != null &&
-            discoveredSize != expectedVirtualSize && discoveredSize > 1L
-        ) {
-            Log.w(
-                "HydraxProxy",
-                "sourceSizeMismatch sourceId=$sourceId metadata=$expectedVirtualSize probe=$discoveredSize"
-            )
-        }
+    private fun discoverPartMap(
+        realUrl: String,
+        fallbackUrl: String?,
+        expectedVirtualSize: Long?,
+        sourceId: String
+    ): PartMap? {
+        val candidates = listOfNotNull(realUrl, fallbackUrl?.takeIf { it.isNotBlank() && it != realUrl })
+        for (baseCandidate in candidates) {
+            val urls = mutableListOf<String>()
+            val sizes = mutableListOf<Long>()
+            var total = 0L
 
-        val map = PartMap(totalSize, maxRangeSize.coerceAtLeast(1L))
-        Log.i(
-            "HydraxProxy",
-            "sourceMap sourceId=$sourceId mode=single_url_range " +
-                "virtualTotal=${map.virtualTotalSize} maxRange=${map.maxRangeSize}"
-        )
-        return map
+            for (partIndex in 0 until MAX_DISCOVERY_PARTS) {
+                val partUrl = physicalPartUrl(baseCandidate, partIndex)
+                val partSize = probeRangeSize(partUrl) ?: break
+                if (partSize <= 0L) break
+                urls.add(partUrl)
+                sizes.add(partSize)
+                total += partSize
+
+                if (expectedVirtualSize != null && total >= expectedVirtualSize) {
+                    break
+                }
+            }
+
+            if (urls.isNotEmpty()) {
+                val isSingleChunk = urls.size == 1 &&
+                    expectedVirtualSize != null &&
+                    total < expectedVirtualSize
+                val virtualTotal = expectedVirtualSize ?: total
+                val starts = ArrayList<Long>(sizes.size)
+                var cumulative = 0L
+                sizes.forEach { size ->
+                    starts.add(cumulative)
+                    cumulative += size
+                }
+                val map = PartMap(urls, sizes, starts, virtualTotal, isSingleChunk)
+                Log.i(
+                    "HydraxProxy",
+                    "sourceMap sourceId=$sourceId base=${URI(baseCandidate).host} " +
+                        "parts=${urls.size} sum=$total virtualTotal=$virtualTotal singleChunk=$isSingleChunk"
+                )
+                return map
+            }
+        }
+        return null
     }
 
     private fun getPartMap(
         realUrl: String,
+        fallbackUrl: String?,
         expectedVirtualSize: Long?,
-        maxRangeSize: Long,
         sourceId: String
     ): PartMap? {
         partMapCache[realUrl]?.let { return it }
         return synchronized(partMapCache) {
             partMapCache[realUrl] ?: discoverPartMap(
                 realUrl,
+                fallbackUrl,
                 expectedVirtualSize,
-                maxRangeSize,
                 sourceId
             )?.also { partMapCache[realUrl] = it }
         }
@@ -257,7 +268,7 @@ object HydraxProxy {
     }
 
     fun start() {
-        Log.i("HydraxProxy", "H3_SINGLE_URL_RANGE_BUILD=20261220_V2")
+        Log.i("HydraxProxy", "H3_MULTIPART_SEEK_FIX_BUILD=20261220_V3")
         if (isRunning) return
         try {
             serverSocket = ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
@@ -280,7 +291,7 @@ object HydraxProxy {
 
     fun stop() {
         isRunning = false
-        try { serverSocket?.close() } catch (e: Exception) {}
+        try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
         port = 0
         Log.i("HydraxProxy", "Proxy server dihentikan.")
@@ -299,7 +310,6 @@ object HydraxProxy {
             val parts = requestLine.split(" ")
             if (parts.size < 2) return
             val path = parts[1]
-
             if (!path.contains("?url=")) return
 
             val query = path.substringAfter("?")
@@ -312,10 +322,12 @@ object HydraxProxy {
             val encodedUrl = params["url"] ?: return
             val keyHex = params["key"] ?: return
             val realUrl = String(Base64.decode(encodedUrl, Base64.URL_SAFE))
+            val fallbackUrl = params["alt"]?.takeIf { it.isNotBlank() }?.let {
+                runCatching { String(Base64.decode(it, Base64.URL_SAFE)) }.getOrNull()
+            }
             val expectedVirtualSize = params["size"]?.toLongOrNull()?.takeIf { it > 0L }
-            val maxRangeSize = params["chunk"]?.toLongOrNull()?.takeIf { it > 0L } ?: (8L * 1024L * 1024L)
             val sourceId = params["sid"]?.takeIf { it.matches(Regex("[a-fA-F0-9]{12}")) }
-                ?: HydraxProxy.sourceId(realUrl)
+                ?: sourceId(realUrl)
 
             var rangeHeader: String? = null
             while (true) {
@@ -334,7 +346,7 @@ object HydraxProxy {
             val reqEnd = requestedRange?.getOrNull(1)?.toLongOrNull()
             Log.i("HydraxProxy", "[$clientId] [->] EXO MINTA RANGE : ${rangeHeader ?: "FULL (bytes=0-)"}")
 
-            val partMap = getPartMap(realUrl, expectedVirtualSize, maxRangeSize, sourceId)
+            val partMap = getPartMap(realUrl, fallbackUrl, expectedVirtualSize, sourceId)
             if (partMap == null) {
                 Log.e("HydraxProxy", "[$clientId] sourceMapUnavailable sourceId=$sourceId")
                 output.write("HTTP/1.1 503 Service Unavailable\r\n".toByteArray())
@@ -342,34 +354,38 @@ object HydraxProxy {
                 output.flush()
                 return
             }
+
             if (reqStart < 0L || reqStart >= partMap.virtualTotalSize ||
                 (reqEnd != null && reqEnd < reqStart)
             ) {
+                writeRangeNotSatisfiable(output, partMap.virtualTotalSize)
+                return
+            }
+
+            // Jika URL .fd hanya menyediakan chunk awal (mis. 16MB) dan user melakukan seek
+            // melewati batas chunk tersebut, kembalikan 416 dengan total virtual agar ExoPlayer
+            // tidak salah mengira file berakhir di 16MB.
+            val partIndex = partMap.cumulativeStarts.indices.firstOrNull { idx ->
+                val start = partMap.cumulativeStarts[idx]
+                reqStart >= start && reqStart < start + partMap.partSizes[idx]
+            }
+            if (partIndex == null) {
                 Log.w(
                     "HydraxProxy",
-                    "[$clientId] invalidGlobalRange sourceId=$sourceId globalStart=$reqStart " +
-                        "virtualTotal=${partMap.virtualTotalSize}"
+                    "[$clientId] seekOutsideMappedParts sourceId=$sourceId reqStart=$reqStart " +
+                        "mappedEnd=${partMap.cumulativeStarts.last() + partMap.partSizes.last()}"
                 )
                 writeRangeNotSatisfiable(output, partMap.virtualTotalSize)
                 return
             }
 
-            val localOffset = reqStart
-            val requestedEnd = reqEnd ?: (reqStart + partMap.maxRangeSize - 1L)
-            val localEnd = minOf(
-                partMap.virtualTotalSize - 1L,
-                requestedEnd,
-                reqStart + partMap.maxRangeSize - 1L
-            )
-            val targetUrl = realUrl
+            val partStart = partMap.cumulativeStarts[partIndex]
+            val partSize = partMap.partSizes[partIndex]
+            val localOffset = reqStart - partStart
+            val requestedLocalEnd = reqEnd?.minus(partStart)
+            val localEnd = minOf(partSize - 1L, requestedLocalEnd ?: (partSize - 1L))
+            val targetUrl = partMap.partUrls[partIndex]
             val serverRangeHeader = "bytes=$localOffset-$localEnd"
-            Log.i(
-                "HydraxProxy",
-                "[$clientId] H3_RANGE sourceId=$sourceId urlMode=single " +
-                    "globalStart=$reqStart globalEnd=${reqEnd ?: "OPEN"} localStart=$localOffset localEnd=$localEnd " +
-                    "range=$serverRangeHeader virtualTotal=${partMap.virtualTotalSize} " +
-                    "maxRange=${partMap.maxRangeSize} target=${safeUrlForProxyLog(targetUrl)}"
-            )
 
             val request = Request.Builder()
                 .url(targetUrl)
@@ -381,124 +397,41 @@ object HydraxProxy {
                 .build()
 
             val startTime = System.currentTimeMillis()
-            Log.d(
-                "HydraxProxy",
-                "[$clientId] upstreamRequest sourceId=$sourceId physicalRange=$serverRangeHeader"
-            )
-
             response = proxyClient.newCall(request).execute()
             val timeTaken = System.currentTimeMillis() - startTime
 
-            val upstreamCode = response.code
-            val upstreamContentRange = response.header("Content-Range").orEmpty()
-            val upstreamContentLength = response.header("Content-Length")?.toLongOrNull()
-            val upstreamBody = response.body.byteStream()
+            val code = response.code
+            val contentRange = response.header("Content-Range").orEmpty()
+            var translatedContentRange: String? = null
 
-            val synthesizePartial = upstreamCode == 200
-            if (upstreamCode !in setOf(200, 206)) {
-                Log.w(
-                    "HydraxProxy",
-                    "[$clientId] upstreamRejected sourceId=$sourceId status=$upstreamCode " +
-                        "range=$serverRangeHeader"
-                )
-            }
-
-            var effectiveEnd = localEnd
-            var upstreamTotalSize = partMap.virtualTotalSize
-
-            if (upstreamCode == 206) {
-                val match = Regex("(?i)^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$")
-                    .find(upstreamContentRange)
-                val actualStart = match?.groupValues?.getOrNull(1)?.toLongOrNull()
-                val actualEnd = match?.groupValues?.getOrNull(2)?.toLongOrNull()
-                val parsedTotal = match?.groupValues?.getOrNull(3)?.toLongOrNull()
-
-                if (actualStart == null || actualEnd == null || actualStart != reqStart || actualEnd < reqStart) {
-                    Log.e(
-                        "HydraxProxy",
-                        "[$clientId] invalidUpstreamRange sourceId=$sourceId " +
-                            "requested=$serverRangeHeader received=$upstreamContentRange"
-                    )
-                    output.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
-                    output.flush()
-                    return
-                }
-                effectiveEnd = actualEnd
-                if (parsedTotal != null && parsedTotal > 0L) {
-                    upstreamTotalSize = parsedTotal
-                }
-            } else if (upstreamCode == 200) {
-                var remainingToSkip = reqStart
-                while (remainingToSkip > 0L) {
-                    val skipped = upstreamBody.skip(remainingToSkip)
-                    if (skipped > 0L) {
-                        remainingToSkip -= skipped
-                    } else {
-                        val one = upstreamBody.read()
-                        if (one == -1) break
-                        remainingToSkip--
-                    }
-                }
-                if (remainingToSkip != 0L) {
-                    Log.e(
-                        "HydraxProxy",
-                        "[$clientId] upstreamTooShort sourceId=$sourceId " +
-                            "cannotSkip=$remainingToSkip requestedOffset=$reqStart"
-                    )
-                    output.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
-                    output.flush()
-                    return
+            if (code == 206 && contentRange.isNotEmpty()) {
+                val match = Regex("(?i)^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$").find(contentRange)
+                val physStart = match?.groupValues?.getOrNull(1)?.toLongOrNull()
+                val physEnd = match?.groupValues?.getOrNull(2)?.toLongOrNull()
+                if (physStart != null && physEnd != null) {
+                    val globalStart = partStart + physStart
+                    val globalEnd = partStart + physEnd
+                    translatedContentRange = "bytes $globalStart-$globalEnd/${partMap.virtualTotalSize}"
                 }
             }
 
-            val actualBodyLength = effectiveEnd - reqStart + 1L
-            val clientCode = if (synthesizePartial) 206 else upstreamCode
-            val clientMessage = if (synthesizePartial) "Partial Content" else response.message
-            val translatedContentRange = when {
-                synthesizePartial -> "bytes $reqStart-$effectiveEnd/$upstreamTotalSize"
-                upstreamCode == 206 -> "bytes $reqStart-$effectiveEnd/$upstreamTotalSize"
-                else -> null
-            }
-            val clientContentLength = when {
-                synthesizePartial -> actualBodyLength
-                upstreamCode == 206 -> actualBodyLength
-                else -> upstreamContentLength
-            }
-
-            Log.i(
-                "HydraxProxy",
-                "[$clientId] upstreamStatus=$upstreamCode clientStatus=$clientCode " +
-                    "physicalRange=$upstreamContentRange virtualRange=${translatedContentRange ?: "NONE"} " +
-                    "virtualTotal=$upstreamTotalSize timeMs=$timeTaken " +
-                    "contentLength=${upstreamContentLength ?: "UNKNOWN"}"
-            )
-
-            output.write("HTTP/1.1 $clientCode $clientMessage\r\n".toByteArray())
+            output.write("HTTP/1.1 $code ${response.message}\r\n".toByteArray())
             for ((key, value) in response.headers) {
                 if (key.equals("transfer-encoding", true) ||
                     key.equals("content-encoding", true) ||
                     key.equals("connection", true) ||
-                    key.equals("content-range", true) ||
-                    key.equals("content-length", true)) continue
+                    key.equals("content-range", true)) continue
                 output.write("$key: $value\r\n".toByteArray())
             }
-            if (translatedContentRange != null) {
+            if (code == 206 && translatedContentRange != null) {
                 output.write("Content-Range: $translatedContentRange\r\n".toByteArray())
-                output.write("Accept-Ranges: bytes\r\n".toByteArray())
-            }
-            if (clientContentLength != null) {
-                output.write("Content-Length: $clientContentLength\r\n".toByteArray())
             }
             output.write("Connection: close\r\n\r\n".toByteArray())
             output.flush()
 
-            if (upstreamCode !in setOf(200, 206)) {
-                Log.w("HydraxProxy", "[$clientId] Hydrax HTTP $upstreamCode; body tidak diteruskan.")
-                return
-            }
+            if (!response.isSuccessful) return
 
-            val inputStream = upstreamBody
-
+            val inputStream = response.body.byteStream()
             val keyBytes = keyHex.toByteArray(Charsets.UTF_8)
             val secretKey = SecretKeySpec(keyBytes, "AES")
             val ivSpec = IvParameterSpec(keyBytes.copyOfRange(0, 16))
@@ -507,67 +440,42 @@ object HydraxProxy {
 
             if (reqStart > 0 && reqStart < 65536) {
                 cipher.update(ByteArray(reqStart.toInt()))
-                Log.d("HydraxProxy", "[$clientId] [+] Cipher dimajukan sebanyak $reqStart byte")
-            } else if (reqStart >= 65536) {
-                Log.d("HydraxProxy", "[$clientId] [+] Bypass dekripsi karena offset >= 64KB ($reqStart)")
             }
 
             var offset = reqStart
             var totalSent = 0L
-            var remainingToSend = if (synthesizePartial || upstreamCode == 206) {
-                actualBodyLength
-            } else {
-                Long.MAX_VALUE
-            }
             val buffer = ByteArray(32768)
-            while (remainingToSend > 0L) {
-                val wanted = minOf(buffer.size.toLong(), remainingToSend).toInt()
-                val bytesRead = inputStream.read(buffer, 0, wanted)
-                if (bytesRead == -1) break
+            var bytesRead: Int
 
-                if (offset < 65536L) {
-                    val decryptLength = minOf(bytesRead.toLong(), 65536L - offset).toInt()
-                    if (decryptLength > 0) {
-                        val decrypted = cipher.update(buffer, 0, decryptLength)
-                        if (decrypted != null) output.write(decrypted)
-                    }
-                    if (decryptLength < bytesRead) {
-                        output.write(buffer, decryptLength, bytesRead - decryptLength)
-                    }
+            while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                if (offset < 65536) {
+                    val n = minOf(bytesRead.toLong(), 65536L - offset).toInt()
+                    val decrypted = cipher.update(buffer, 0, n)
+                    if (decrypted != null) output.write(decrypted)
+                    if (n < bytesRead) output.write(buffer, n, bytesRead - n)
                 } else {
                     output.write(buffer, 0, bytesRead)
                 }
                 offset += bytesRead
                 totalSent += bytesRead
-                remainingToSend -= bytesRead
                 output.flush()
-            }
-            if (remainingToSend > 0L && remainingToSend != Long.MAX_VALUE) {
-                Log.e(
-                    "HydraxProxy",
-                    "[$clientId] upstreamBodyTruncated sourceId=$sourceId " +
-                        "sent=$totalSent expected=$actualBodyLength missing=$remainingToSend"
-                )
             }
             val finalTime = (System.currentTimeMillis() - startTime - timeTaken) / 1000.0
             val kbps = if (finalTime > 0) (totalSent / 1024.0) / finalTime else 0.0
-
             Log.i("HydraxProxy", "[$clientId] [OK] Streaming Selesai. Total: $totalSent bytes | Speed: ${String.format("%.2f", kbps)} KB/s")
-
         } catch (e: SocketException) {
-            Log.w("HydraxProxy", "[$clientId] [X] ExoPlayer memutus koneksi/Seek/Cancel: ${e.message ?: "Broken Pipe/Connection Reset"}")
+            Log.w("HydraxProxy", "[$clientId] [X] ExoPlayer memutus koneksi/Seek/Cancel: ${e.message ?: "Broken Pipe"}")
         } catch (e: Exception) {
             Log.e("HydraxProxy", "[$clientId] [!] Error Stream putus di tengah jalan: ${e.message}")
         } finally {
-            try { response?.close() } catch (e: Exception) {}
-            try { client.close() } catch (e: Exception) {}
-            Log.d("HydraxProxy", "[$clientId] [-] Socket ditutup & Memori dibersihkan.")
+            try { response?.close() } catch (_: Exception) {}
+            try { client.close() } catch (_: Exception) {}
         }
     }
 }
 
 // =========================================================================
-// EXTRACTOR 1: ABYSS / HYDRAX (TRANSPARENT LOCAL PROXY) -> 100% UTUH
+// EXTRACTOR 1: ABYSS / HYDRAX
 // =========================================================================
 open class AbyssExtractor : ExtractorApi() {
     override val name = "Abyss"
@@ -596,7 +504,6 @@ open class AbyssExtractor : ExtractorApi() {
             val datas = Regex("""datas\s*=\s*"([^"]+)"""").find(html)?.groupValues?.get(1) ?: return
 
             val decodedDatas = String(Base64.decode(datas, Base64.DEFAULT), Charsets.ISO_8859_1)
-            Log.d("HydraxProxy", "H3_OUTER_JSON received chars=${decodedDatas.length} (payload omitted)")
             val dataJson = jsonMapper.readValue(decodedDatas, HydraxData::class.java)
 
             val infoSlug = dataJson.slug ?: slug
@@ -617,7 +524,6 @@ open class AbyssExtractor : ExtractorApi() {
             cipher.init(Cipher.DECRYPT_MODE, secretKey, ivSpec)
 
             val decryptedText = String(cipher.doFinal(mediaStr.toByteArray(Charsets.ISO_8859_1)), Charsets.UTF_8)
-            Log.d("HydraxProxy", "H3_DECRYPTED_JSON received chars=${decryptedText.length} (payload omitted)")
             val mediaJson = jsonMapper.readValue(decryptedText, HydraxMedia::class.java)
 
             val mp4 = mediaJson.mp4
@@ -625,37 +531,24 @@ open class AbyssExtractor : ExtractorApi() {
             val firstDataByResolution = mp4?.firstDatas.orEmpty()
                 .mapNotNull { item -> item.resId?.let { it to item } }
                 .toMap()
-            Log.i(
-                "HydraxProxy",
-                "H3_SOURCE_LIST count=${mp4Sources.size} labels=${mp4Sources.joinToString { it.label.orEmpty() }} " +
-                    "firstDatas=${firstDataByResolution.size} domains=${mp4?.domains?.toString()?.take(1200) ?: "NONE"}"
-            )
 
             mp4Sources.forEach { src ->
+                if (src.status == false) return@forEach
                 val label = src.label ?: "Unknown"
                 val firstData = src.resId?.let { firstDataByResolution[it] }
                 val path = src.path.orEmpty()
                 val baseUrl = src.url.orEmpty()
-                val fdUrl = firstData?.url.orEmpty()
-                val safeFd = safeUrlForLog(fdUrl)
-                val safeBase = safeUrlForLog(baseUrl)
-                Log.i(
-                    "HydraxProxy",
-                    "H3_SOURCE_META label=$label resId=${src.resId} size=${src.size} " +
-                        "sourcePartSize=${src.partSize} path=${src.path.orEmpty().take(500)} " +
-                        "base=${safeBase} subPresent=${!src.sub.isNullOrBlank()} " +
-                        "firstSize=${firstData?.size} firstPartSize=${firstData?.partSize} " +
-                        "firstUrl=${safeFd}"
-                )
-                val srcUrl = firstData?.url?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
-                    ?: when {
-                        path.startsWith("https://") || path.startsWith("http://") -> path
-                        baseUrl.startsWith("https://") || baseUrl.startsWith("http://") ->
-                            if (path.isNotBlank()) "${baseUrl.trimEnd('/')}/${path.trimStart('/')}" else baseUrl
-                        else -> ""
-                    }
 
-                if (srcUrl.isNotBlank() && src.status != false) {
+                val altUrl = when {
+                    path.startsWith("https://") || path.startsWith("http://") -> path
+                    baseUrl.startsWith("https://") || baseUrl.startsWith("http://") ->
+                        if (path.isNotBlank()) "${baseUrl.trimEnd('/')}/${path.trimStart('/')}" else baseUrl
+                    else -> ""
+                }
+                val srcUrl = firstData?.url?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+                    ?: altUrl
+
+                if (srcUrl.isNotBlank()) {
                     val filename = try {
                         URI(srcUrl).path.substringAfterLast("/")
                     } catch (_: Exception) {
@@ -669,19 +562,13 @@ open class AbyssExtractor : ExtractorApi() {
                     HydraxProxy.start()
 
                     val encodedUrl = Base64.encodeToString(srcUrl.toByteArray(), Base64.URL_SAFE or Base64.NO_WRAP)
+                    val altParam = if (altUrl.isNotBlank() && altUrl != srcUrl) {
+                        "&alt=" + Base64.encodeToString(altUrl.toByteArray(), Base64.URL_SAFE or Base64.NO_WRAP)
+                    } else ""
                     val sizeParam = (firstData?.size ?: src.size)?.takeIf { it > 0L }?.toString().orEmpty()
-                    val chunkParam = firstData?.partSize?.takeIf { it > 0L }?.toString()
-                        ?: (8L * 1024L * 1024L).toString()
                     val localProxyUrl =
                         "http://127.0.0.1:${HydraxProxy.port}/?url=$encodedUrl" +
-                            "&key=$fnKeyHex&size=$sizeParam&chunk=$chunkParam&sid=$sourceId"
-                    Log.i(
-                        "HydraxProxy",
-                        "H3_SOURCE_REGISTER label=$label resId=${src.resId} codec=${firstData?.codec ?: src.codec.orEmpty()} " +
-                            "virtualTotal=${firstData?.size ?: src.size ?: "UNKNOWN"} " +
-                            "firstPartSize=${firstData?.partSize ?: "UNKNOWN"} sourcePartSize=${src.partSize ?: "UNKNOWN"} " +
-                            "streamUrl=${safeUrlForLog(srcUrl)} sourceId=$sourceId"
-                    )
+                            "&key=$fnKeyHex&size=$sizeParam&sid=$sourceId$altParam"
 
                     callback(
                         newExtractorLink(
@@ -698,18 +585,6 @@ open class AbyssExtractor : ExtractorApi() {
             }
         } catch (e: Exception) {
             e.printStackTrace()
-        }
-    }
-
-    private fun safeUrlForLog(value: String): String {
-        if (value.isBlank()) return "EMPTY"
-        return try {
-            val uri = URI(value)
-            val host = uri.host ?: "unknown-host"
-            val path = uri.path.orEmpty().take(500)
-            "$host$path"
-        } catch (_: Exception) {
-            "INVALID_URL"
         }
     }
 
@@ -732,7 +607,7 @@ open class AbyssExtractor : ExtractorApi() {
 }
 
 // =========================================================================
-// EXTRACTOR 2: TURBO VIP -> 100% UTUH
+// EXTRACTOR 2: TURBO VIP
 // =========================================================================
 open class Lk21TurboExtractor : ExtractorApi() {
     override var name    = "LK21 TurboVIP"
@@ -760,18 +635,10 @@ open class Lk21TurboExtractor : ExtractorApi() {
     ) {
         try {
             val id = url.substringAfter("/t/").substringBefore("?")
-            if (id.isEmpty() || !url.contains("/t/")) {
-                Log.w(DEBUG_TAG, "extractor=TurboVIP stop=invalid_player_url url=$url")
-                return
-            }
+            if (id.isEmpty() || !url.contains("/t/")) return
 
-            val playerUrl = if (url.startsWith("http://") || url.startsWith("https://")) {
-                url
-            } else {
-                "$mainUrl/t/$id"
-            }
+            val playerUrl = if (url.startsWith("http://") || url.startsWith("https://")) url else "$mainUrl/t/$id"
             val wrapperReferer = referer ?: "https://playeriframe.sbs/"
-
             val pageHeaders = mutableMapOf(
                 "User-Agent" to TURBO_UA,
                 "Accept" to "text/html,application/xhtml+xml,*/*;q=0.8",
@@ -780,25 +647,13 @@ open class Lk21TurboExtractor : ExtractorApi() {
                 originOf(wrapperReferer)?.let { put("Origin", it) }
             }
 
-            Log.d(DEBUG_TAG, "extractor=TurboVIP request player=$playerUrl referer=$wrapperReferer")
             val playerResponse = app.get(playerUrl, headers = pageHeaders)
-            val finalPlayerUrl = playerResponse.url
             val html = playerResponse.text
-            Log.d(
-                DEBUG_TAG,
-                "extractor=TurboVIP status=${playerResponse.code} requested=$playerUrl final=$finalPlayerUrl"
-            )
-
             var m3u8Url = Regex("""data-hash="([^"]+)"""").find(html)?.groupValues?.get(1)
             if (m3u8Url.isNullOrBlank()) {
                 m3u8Url = Regex("""urlPlay\s*=\s*'([^']+)'""").find(html)?.groupValues?.get(1)
             }
-            if (m3u8Url.isNullOrBlank()) {
-                Log.w(DEBUG_TAG, "extractor=TurboVIP stop=media_not_found final=$finalPlayerUrl")
-                return
-            }
-
-            Log.d(DEBUG_TAG, "extractor=TurboVIP media=$m3u8Url player=$finalPlayerUrl")
+            if (m3u8Url.isNullOrBlank()) return
 
             val type = if (m3u8Url.substringBefore("?").endsWith(".mp4", ignoreCase = true)) {
                 ExtractorLinkType.VIDEO
@@ -815,10 +670,6 @@ open class Lk21TurboExtractor : ExtractorApi() {
                 ) {
                     this.quality = Qualities.Unknown.value
                 }
-            )
-            Log.d(
-                DEBUG_TAG,
-                "extractor=TurboVIP callback media=$m3u8Url type=$type mediaHeaders=none"
             )
         } catch (e: Exception) {
             Log.e(DEBUG_TAG, "extractor=TurboVIP exception url=$url", e)
@@ -842,14 +693,12 @@ private fun parseHlsMasterVariants(playlist: String, masterUrl: String): List<Hl
     if (!playlist.contains("#EXTM3U") || !playlist.contains("#EXT-X-STREAM-INF")) {
         return emptyList()
     }
-
     val lines = playlist.lineSequence().map { it.trim() }.toList()
     val result = mutableListOf<HlsVariant>()
     for (index in lines.indices) {
         val info = lines[index]
         if (!info.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) continue
-        val uri = lines.drop(index + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") }
-            ?: continue
+        val uri = lines.drop(index + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: continue
         val resolution = Regex("""RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE)
             .find(info)?.groupValues?.getOrNull(1)
         val name = Regex("""NAME=\"([^\"]+)\"""", RegexOption.IGNORE_CASE)
@@ -888,22 +737,16 @@ open class PlayCdnP2PExtractor : ExtractorApi() {
 
     private class SessionCookieJar : CookieJar {
         private val cookies = mutableListOf<Cookie>()
-
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
             synchronized(this.cookies) {
                 cookies.forEach { incoming ->
                     this.cookies.removeAll {
-                        it.name == incoming.name &&
-                            it.domain == incoming.domain &&
-                            it.path == incoming.path
+                        it.name == incoming.name && it.domain == incoming.domain && it.path == incoming.path
                     }
-                    if (incoming.expiresAt > System.currentTimeMillis()) {
-                        this.cookies.add(incoming)
-                    }
+                    if (incoming.expiresAt > System.currentTimeMillis()) this.cookies.add(incoming)
                 }
             }
         }
-
         override fun loadForRequest(url: HttpUrl): List<Cookie> {
             val now = System.currentTimeMillis()
             return synchronized(cookies) {
@@ -927,9 +770,8 @@ open class PlayCdnP2PExtractor : ExtractorApi() {
         callback: (ExtractorLink) -> Unit
     ) {
         try {
-            val cookieJar = SessionCookieJar()
             val client = app.baseClient.newBuilder()
-                .cookieJar(cookieJar)
+                .cookieJar(SessionCookieJar())
                 .followRedirects(true)
                 .build()
 
@@ -941,59 +783,26 @@ open class PlayCdnP2PExtractor : ExtractorApi() {
                 .build()
 
             val playerUrl = client.newCall(pageRequest).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IllegalStateException("player HTTP ${response.code}")
-                }
+                if (!response.isSuccessful) throw IllegalStateException("player HTTP ${response.code}")
                 response.body.string()
                 response.request.url.toString()
             }
 
             val playerUri = URI(playerUrl)
-            val playerOrigin = if (
-                !playerUri.scheme.isNullOrBlank() && !playerUri.host.isNullOrBlank()
-            ) {
-                "${playerUri.scheme}://${playerUri.host}" +
-                    if (playerUri.port > 0) ":${playerUri.port}" else ""
-            } else {
-                throw IllegalStateException("player origin tidak valid")
-            }
-
-            val slug = playerUri.path
-                ?.trimEnd('/')
-                ?.substringAfterLast('/')
-                ?.takeIf { it.isNotBlank() }
+            val playerOrigin = "${playerUri.scheme}://${playerUri.host}" +
+                if (playerUri.port > 0) ":${playerUri.port}" else ""
+            val slug = playerUri.path?.trimEnd('/')?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("player slug kosong")
 
-            val verifyRequest = requestBuilder(
-                "$playerOrigin/verify/$slug",
-                playerUrl
-            )
-                .get()
-                .build()
-
-            val (verifyHttpStatus, verify) = client.newCall(verifyRequest).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IllegalStateException("verify HTTP ${response.code}")
-                }
-                response.code to jsonMapper.readValue(
-                    response.body.string(),
-                    PlayCdnVerifyResponse::class.java
-                )
+            val verifyRequest = requestBuilder("$playerOrigin/verify/$slug", playerUrl).get().build()
+            val verify = client.newCall(verifyRequest).execute().use { response ->
+                if (!response.isSuccessful) throw IllegalStateException("verify HTTP ${response.code}")
+                jsonMapper.readValue(response.body.string(), PlayCdnVerifyResponse::class.java)
             }
 
-            if (!verify.status.equals("success", ignoreCase = true)) {
-                throw IllegalStateException(
-                    "verify status=${verify.status} message=${verify.message.orEmpty()}"
-                )
-            }
-
-            val mediaUrl = verify.fileUrl?.takeIf {
-                it.startsWith("https://") || it.startsWith("http://")
-            } ?: throw IllegalStateException("fileUrl absolut tidak ditemukan")
-
-            val mediaType = if (
-                mediaUrl.substringBefore("?").endsWith(".mp4", ignoreCase = true)
-            ) {
+            if (!verify.status.equals("success", ignoreCase = true)) return
+            val mediaUrl = verify.fileUrl?.takeIf { it.startsWith("http") } ?: return
+            val mediaType = if (mediaUrl.substringBefore("?").endsWith(".mp4", ignoreCase = true)) {
                 ExtractorLinkType.VIDEO
             } else {
                 ExtractorLinkType.M3U8
@@ -1001,10 +810,8 @@ open class PlayCdnP2PExtractor : ExtractorApi() {
 
             val variants = if (mediaType == ExtractorLinkType.M3U8) {
                 runCatching {
-                    val playlist = client.newCall(
-                        requestBuilder(mediaUrl, playerUrl).get().build()
-                    ).execute().use { response ->
-                        if (response.isSuccessful) response.body.string() else ""
+                    val playlist = client.newCall(requestBuilder(mediaUrl, playerUrl).get().build()).execute().use {
+                        if (it.isSuccessful) it.body.string() else ""
                     }
                     parseHlsMasterVariants(playlist, mediaUrl)
                 }.getOrDefault(emptyList())
@@ -1013,35 +820,18 @@ open class PlayCdnP2PExtractor : ExtractorApi() {
             if (variants.isNotEmpty()) {
                 variants.forEach { variant ->
                     callback(
-                        newExtractorLink(
-                            source = name,
-                            name = "PlayCDN ${variant.label}",
-                            url = variant.url,
-                            type = ExtractorLinkType.M3U8
-                        ) {
+                        newExtractorLink(source = name, name = "PlayCDN ${variant.label}", url = variant.url, type = ExtractorLinkType.M3U8) {
                             this.quality = qualityFromLabel(variant.label)
                         }
                     )
                 }
             } else {
                 callback(
-                    newExtractorLink(
-                        source = name,
-                        name = "PlayCDN P2P",
-                        url = mediaUrl,
-                        type = mediaType
-                    ) {
+                    newExtractorLink(source = name, name = "PlayCDN P2P", url = mediaUrl, type = mediaType) {
                         this.quality = Qualities.Unknown.value
                     }
                 )
             }
-
-            Log.d(
-                DEBUG_TAG,
-                "extractor=PlayCDN current verify status=${verify.status} " +
-                    "http=$verifyHttpStatus slugLength=${slug.length} type=$mediaType mediaHost=" +
-                    runCatching { URI(mediaUrl).host }.getOrNull()
-            )
         } catch (e: Exception) {
             Log.e(DEBUG_TAG, "extractor=PlayCDN failed player=$url", e)
         }
@@ -1049,7 +839,7 @@ open class PlayCdnP2PExtractor : ExtractorApi() {
 }
 
 // =========================================================================
-// EXTRACTOR 4: HOW NETWORK -> 100% UTUH
+// EXTRACTOR 4: HOW NETWORK
 // =========================================================================
 open class HowNetworkExtractor : ExtractorApi() {
     override var name    = "LK21 HowNetwork"
@@ -1074,29 +864,16 @@ open class HowNetworkExtractor : ExtractorApi() {
                     "Accept"     to "*/*",
                     "User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36"
                 ),
-                data = mapOf(
-                    "r" to "https://playeriframe.sbs/",
-                    "d" to "cloud.hownetwork.xyz"
-                )
+                data = mapOf("r" to "https://playeriframe.sbs/", "d" to "cloud.hownetwork.xyz")
             ).text
 
-            val parsedRes = try { jsonMapper.readValue(response, HowNetworkResponse::class.java) } catch (e: Exception) { null }
-            val m3u8Url = parsedRes?.file
-
+            val m3u8Url = runCatching { jsonMapper.readValue(response, HowNetworkResponse::class.java).file }.getOrNull()
             if (!m3u8Url.isNullOrBlank()) {
                 callback(
-                    newExtractorLink(
-                        source = "LK21 HowNetwork",
-                        name   = "HowNetwork HD",
-                        url    = m3u8Url,
-                        type = ExtractorLinkType.M3U8
-                    ) {
+                    newExtractorLink(source = "LK21 HowNetwork", name = "HowNetwork HD", url = m3u8Url, type = ExtractorLinkType.M3U8) {
                         this.referer = "$mainUrl/"
                         this.quality = Qualities.Unknown.value
-                        this.headers = mapOf(
-                            "Origin"  to mainUrl,
-                            "Referer" to "$mainUrl/"
-                        )
+                        this.headers = mapOf("Origin" to mainUrl, "Referer" to "$mainUrl/")
                     }
                 )
             }
@@ -1107,7 +884,7 @@ open class HowNetworkExtractor : ExtractorApi() {
 }
 
 // =========================================================================
-// EXTRACTOR 5: CAST HD (YANG SUKSES JEBOL VERIFIKASI SELESAI SINKRONISASI)
+// EXTRACTOR 5: CAST HD
 // =========================================================================
 open class CastExtractor : ExtractorApi() {
     override var name    = "CAST HD"
@@ -1238,23 +1015,14 @@ open class CastExtractor : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val playerUri = try {
-            URI(url)
-        } catch (e: Exception) {
+        val playerUri = try { URI(url) } catch (e: Exception) {
             Log.e(DEBUG_TAG, "extractor=Cast invalidPlayerUrl url=$url", e)
             return
         }
-        val playerOrigin = if (
-            !playerUri.scheme.isNullOrBlank() && !playerUri.host.isNullOrBlank()
-        ) {
-            "${playerUri.scheme}://${playerUri.host}" +
-                if (playerUri.port > 0) ":${playerUri.port}" else ""
-        } else {
-            Log.e(DEBUG_TAG, "extractor=Cast missingPlayerOrigin url=$url")
-            return
-        }
-        val videoId = playerUri.path?.trimEnd('/')?.substringAfterLast('/')
-            ?.takeIf { it.isNotBlank() } ?: return
+        val playerOrigin = if (!playerUri.scheme.isNullOrBlank() && !playerUri.host.isNullOrBlank()) {
+            "${playerUri.scheme}://${playerUri.host}" + if (playerUri.port > 0) ":${playerUri.port}" else ""
+        } else return
+        val videoId = playerUri.path?.trimEnd('/')?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: return
         val refererUri = runCatching { referer?.let { URI(it) } }.getOrNull()
         val isVideonodeEmbed = refererUri?.host?.let {
             it.equals("videonode.de", ignoreCase = true) || it.endsWith(".videonode.de", ignoreCase = true)
@@ -1277,17 +1045,13 @@ open class CastExtractor : ExtractorApi() {
         )
 
         try {
-            Log.d(DEBUG_TAG, "extractor=Cast called player=$url origin=$playerOrigin videoId=$videoId")
-            val detailsRes = app.get("$playerOrigin/api/videos/$videoId/embed/details", headers = commonHeaders)
-            val settingsRes = app.get("$playerOrigin/api/videos/$videoId/embed/settings", headers = commonHeaders)
-            Log.d(DEBUG_TAG, "extractor=Cast detailsStatus=${detailsRes.code} settingsStatus=${settingsRes.code}")
+            app.get("$playerOrigin/api/videos/$videoId/embed/details", headers = commonHeaders)
+            app.get("$playerOrigin/api/videos/$videoId/embed/settings", headers = commonHeaders)
 
-            val chalRes  = app.post("$playerOrigin/api/videos/access/challenge", headers = commonHeaders)
-            Log.d(DEBUG_TAG, "extractor=Cast challengeStatus=${chalRes.code}")
+            val chalRes = app.post("$playerOrigin/api/videos/access/challenge", headers = commonHeaders)
             val chalJson = jsonMapper.readValue(chalRes.text, CastChalResp::class.java)
-
             val nonce = chalJson.nonce ?: return
-            val cid   = chalJson.challenge_id ?: return
+            val cid = chalJson.challenge_id ?: return
 
             val kpg = KeyPairGenerator.getInstance("EC")
             kpg.initialize(ECGenParameterSpec("secp256r1"))
@@ -1301,87 +1065,63 @@ open class CastExtractor : ExtractorApi() {
             val pub = kp.public as ECPublicKey
             var xBytes = pub.w.affineX.toByteArray()
             var yBytes = pub.w.affineY.toByteArray()
-
             if (xBytes.size > 32) xBytes = xBytes.copyOfRange(xBytes.size - 32, xBytes.size)
             if (yBytes.size > 32) yBytes = yBytes.copyOfRange(yBytes.size - 32, yBytes.size)
             if (xBytes.size < 32) xBytes = ByteArray(32 - xBytes.size) { 0 } + xBytes
             if (yBytes.size < 32) yBytes = ByteArray(32 - yBytes.size) { 0 } + yBytes
 
             val attestPayload = mapOf(
-                "viewer_id"   to "",
-                "device_id"   to "",
-                "challenge_id" to cid,
-                "nonce"       to nonce,
-                "signature"   to b64url(rawSignature),
-                "public_key"  to mapOf(
+                "viewer_id" to "", "device_id" to "", "challenge_id" to cid, "nonce" to nonce,
+                "signature" to b64url(rawSignature),
+                "public_key" to mapOf(
                     "crv" to "P-256", "ext" to true, "key_ops" to listOf("verify"), "kty" to "EC",
                     "x" to b64url(xBytes), "y" to b64url(yBytes)
                 ),
-                "client"     to mapOf("user_agent" to commonHeaders["User-Agent"]!!),
+                "client" to mapOf("user_agent" to commonHeaders["User-Agent"]!!),
                 "attributes" to mapOf("entropy" to "high")
             )
 
-            val attestRes  = app.post("$playerOrigin/api/videos/access/attest", headers = commonHeaders, json = attestPayload)
-            Log.d(DEBUG_TAG, "extractor=Cast attestStatus=${attestRes.code}")
+            val attestRes = app.post("$playerOrigin/api/videos/access/attest", headers = commonHeaders, json = attestPayload)
             val attestJson = jsonMapper.readValue(attestRes.text, CastAttestResp::class.java)
-            val sViewerId  = attestJson.viewer_id ?: return
-            val sDeviceId  = attestJson.device_id ?: return
-            val token      = attestJson.token ?: return
+            val sViewerId = attestJson.viewer_id ?: return
+            val sDeviceId = attestJson.device_id ?: return
+            val token = attestJson.token ?: return
 
-            val fingerprintObj = mapOf(
-                "token"      to token,
-                "viewer_id"  to sViewerId,
-                "device_id"  to sDeviceId,
-                "confidence" to 0.9
+            val fingerprintObj = mapOf("token" to token, "viewer_id" to sViewerId, "device_id" to sDeviceId, "confidence" to 0.9)
+            val captchaRes = app.post("$playerOrigin/api/videos/$videoId/embed/captcha", headers = commonHeaders, json = mapOf("fingerprint" to fingerprintObj))
+            val captchaJson = jsonMapper.readValue(captchaRes.text, CastCaptchaResp::class.java)
+            val powToken = captchaJson.pow_token ?: return
+            val solution = solvePow(powToken, captchaJson.pow_nonce, captchaJson.pow_difficulty ?: 8) ?: return
+
+            val verifyRes = app.post(
+                "$playerOrigin/api/videos/$videoId/embed/captcha/verify",
+                headers = commonHeaders,
+                json = mapOf("pow_token" to powToken, "solution" to solution, "fingerprint" to fingerprintObj)
             )
-
-            val captchaPayload = mapOf("fingerprint" to fingerprintObj)
-            val captchaRes     = app.post("$playerOrigin/api/videos/$videoId/embed/captcha", headers = commonHeaders, json = captchaPayload)
-            Log.d(DEBUG_TAG, "extractor=Cast captchaStatus=${captchaRes.code}")
-            val captchaJson    = jsonMapper.readValue(captchaRes.text, CastCaptchaResp::class.java)
-
-            val powToken   = captchaJson.pow_token ?: return
-            val powNonce   = captchaJson.pow_nonce
-            val difficulty = captchaJson.pow_difficulty ?: 8
-
-            val solution = solvePow(powToken, powNonce, difficulty) ?: return
-            Log.d(DEBUG_TAG, "extractor=Cast powSolved=true difficulty=$difficulty")
-
-            val verifyPayload = mapOf(
-                "pow_token"   to powToken,
-                "solution"    to solution,
-                "fingerprint" to fingerprintObj
-            )
-            val verifyRes = app.post("$playerOrigin/api/videos/$videoId/embed/captcha/verify", headers = commonHeaders, json = verifyPayload)
-            Log.d(DEBUG_TAG, "extractor=Cast captchaVerifyStatus=${verifyRes.code}")
             val verifyJson = jsonMapper.readValue(verifyRes.text, CastVerifyResp::class.java)
             val finalCaptchaToken = verifyJson.captcha_token ?: verifyJson.token ?: return
 
-            val pbPayload = mapOf("fingerprint" to fingerprintObj)
             val playbackHeaders = commonHeaders.toMutableMap().apply {
                 put("x-captcha-token", finalCaptchaToken)
                 put("Cookie", "byse_viewer_id=$sViewerId; byse_device_id=$sDeviceId")
             }
 
-            val pbRes     = app.post("$playerOrigin/api/videos/$videoId/embed/playback", headers = playbackHeaders, json = pbPayload)
-            Log.d(DEBUG_TAG, "extractor=Cast playbackStatus=${pbRes.code}")
-            val pbResp   = jsonMapper.readValue(pbRes.text, CastPbResp::class.java)?.playback ?: return
-            val iv       = b64urlDecode(pbResp.iv ?: return)
-            val payload  = b64urlDecode(pbResp.payload ?: return)
+            val pbRes = app.post("$playerOrigin/api/videos/$videoId/embed/playback", headers = playbackHeaders, json = mapOf("fingerprint" to fingerprintObj))
+            val pbResp = jsonMapper.readValue(pbRes.text, CastPbResp::class.java)?.playback ?: return
+            val iv = b64urlDecode(pbResp.iv ?: return)
+            val payload = b64urlDecode(pbResp.payload ?: return)
             val keyParts = pbResp.key_parts ?: return
 
             val keysToTest = mutableListOf<ByteArray>()
-            val chunks16   = mutableListOf<ByteArray>()
-
+            val chunks16 = mutableListOf<ByteArray>()
             for (p in keyParts) {
                 if (p.length == 32) keysToTest.add(p.toByteArray(Charsets.UTF_8))
                 try {
                     val dec = b64urlDecode(p)
                     if (dec.size == 32) keysToTest.add(dec)
                     else if (dec.size == 16) chunks16.add(dec)
-                } catch (e: Exception) {}
+                } catch (_: Exception) {}
             }
-
             for (i in chunks16.indices) {
                 for (j in chunks16.indices) {
                     if (i != j) keysToTest.add(chunks16[i] + chunks16[j])
@@ -1389,119 +1129,60 @@ open class CastExtractor : ExtractorApi() {
             }
 
             var castSources: List<CastSource> = emptyList()
-
             for (keyBytes in keysToTest) {
                 try {
-                    val aes     = Cipher.getInstance("AES/GCM/NoPadding")
-                    val spec    = GCMParameterSpec(128, iv)
-                    val secKey  = SecretKeySpec(keyBytes, "AES")
-                    aes.init(Cipher.DECRYPT_MODE, secKey, spec)
-                    val decrypted  = aes.doFinal(payload)
-                    val jsonString = String(decrypted, Charsets.UTF_8)
-                    val parsedData = jsonMapper.readValue(jsonString, CastDecrypted::class.java)
-
-                    val validSources = parsedData?.sources
-                        ?.filter { !it.url.isNullOrBlank() }
-                        ?.distinctBy { it.url }
-                        .orEmpty()
+                    val aes = Cipher.getInstance("AES/GCM/NoPadding")
+                    aes.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
+                    val decrypted = String(aes.doFinal(payload), Charsets.UTF_8)
+                    val validSources = jsonMapper.readValue(decrypted, CastDecrypted::class.java)
+                        ?.sources?.filter { !it.url.isNullOrBlank() }?.distinctBy { it.url }.orEmpty()
                     if (validSources.isNotEmpty()) {
                         castSources = validSources
                         break
                     }
-                } catch (e: Exception) {}
+                } catch (_: Exception) {}
             }
 
             if (castSources.isNotEmpty()) {
-                Log.d(
-                    DEBUG_TAG,
-                    "extractor=Cast aesDecryptSuccess=true sourceCount=${castSources.size} " +
-                        "labels=${castSources.joinToString(",") { it.label ?: "HD" }}"
-                )
-
-                val mediaHeaders = mapOf(
-                    "Referer" to "$playerOrigin/",
-                    "User-Agent" to CAST_MEDIA_UA
-                )
+                val mediaHeaders = mapOf("Referer" to "$playerOrigin/", "User-Agent" to CAST_MEDIA_UA)
                 val collectedVariants = mutableListOf<Pair<String, String>>()
 
                 castSources.forEach { src ->
                     val srcUrl = src.url?.takeIf { it.isNotBlank() } ?: return@forEach
                     val srcLabel = src.label?.takeIf { it.isNotBlank() } ?: "HD"
                     val normalVariants = mutableListOf<Pair<String, String>>()
-                    var hlsMasterStatus = "FETCH_FAILED"
-                    var iframeVariantCount = 0
 
                     try {
                         val masterRes = app.get(srcUrl, headers = mediaHeaders)
-                        hlsMasterStatus = masterRes.code.toString()
                         val masterText = masterRes.text
                         val lines = masterText.lines().map { it.trim() }
-                        val validMaster = masterRes.code in 200..299 &&
-                            masterText.trimStart().startsWith("#EXTM3U")
-
-                        iframeVariantCount = lines.count {
-                            it.startsWith("#EXT-X-I-FRAME-STREAM-INF:")
-                        }
-
-                        if (validMaster) {
+                        if (masterRes.code in 200..299 && masterText.trimStart().startsWith("#EXTM3U")) {
                             lines.forEachIndexed { index, line ->
                                 if (!line.startsWith("#EXT-X-STREAM-INF:")) return@forEachIndexed
-
-                                val childUri = lines.drop(index + 1).firstOrNull {
-                                    it.isNotBlank() && !it.startsWith("#")
-                                } ?: return@forEachIndexed
-                                val absoluteChild = runCatching {
-                                    URI(srcUrl).resolve(childUri).toString()
-                                }.getOrNull() ?: return@forEachIndexed
-                                val height = Regex("RESOLUTION=\\d+x(\\d+)")
-                                    .find(line)?.groupValues?.getOrNull(1)
-                                val variantLabel = height?.let { "${it}p" } ?: srcLabel
-                                normalVariants.add(absoluteChild to variantLabel)
+                                val childUri = lines.drop(index + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: return@forEachIndexed
+                                val absoluteChild = runCatching { URI(srcUrl).resolve(childUri).toString() }.getOrNull() ?: return@forEachIndexed
+                                val height = Regex("RESOLUTION=\\d+x(\\d+)").find(line)?.groupValues?.getOrNull(1)
+                                normalVariants.add(absoluteChild to (height?.let { "${it}p" } ?: srcLabel))
                             }
                         }
-                    } catch (e: Exception) {
-                        Log.w(DEBUG_TAG, "extractor=Cast hlsMasterParseFallback reason=${e.javaClass.simpleName}")
-                    }
+                    } catch (_: Exception) {}
 
-                    Log.d(
-                        DEBUG_TAG,
-                        "extractor=Cast sourceLabel=$srcLabel hlsMasterStatus=$hlsMasterStatus " +
-                            "normalVariantCount=${normalVariants.size} iframeVariantCount=$iframeVariantCount"
-                    )
-
-                    if (normalVariants.isNotEmpty()) {
-                        collectedVariants.addAll(normalVariants)
-                    } else {
-                        collectedVariants.add(srcUrl to srcLabel)
-                    }
+                    if (normalVariants.isNotEmpty()) collectedVariants.addAll(normalVariants)
+                    else collectedVariants.add(srcUrl to srcLabel)
                 }
 
-                val playableVariants = collectedVariants
+                collectedVariants
                     .distinctBy { it.first }
                     .sortedByDescending { castLabelToQuality(it.second) }
-
-                playableVariants.forEach { (mediaUrl, variantLabel) ->
-                    val selectedPath = runCatching {
-                        URI(mediaUrl).let { "${it.host}${it.path}" }
-                    }.getOrDefault("invalid")
-                    Log.d(DEBUG_TAG, "extractor=Cast selectedNormalVariant=$selectedPath label=$variantLabel")
-                    callback(
-                        newExtractorLink(
-                            source = "CAST HD",
-                            name   = "CAST $variantLabel",
-                            url    = mediaUrl,
-                            type   = ExtractorLinkType.M3U8
-                        ) {
-                            this.referer = "$playerOrigin/"
-                            this.quality = castLabelToQuality(variantLabel)
-                            this.headers = mediaHeaders
-                        }
-                    )
-                    Log.d(
-                        DEBUG_TAG,
-                        "extractor=Cast callbackMedia=true referer=$playerOrigin/ label=$variantLabel"
-                    )
-                }
+                    .forEach { (mediaUrl, variantLabel) ->
+                        callback(
+                            newExtractorLink(source = "CAST HD", name = "CAST $variantLabel", url = mediaUrl, type = ExtractorLinkType.M3U8) {
+                                this.referer = "$playerOrigin/"
+                                this.quality = castLabelToQuality(variantLabel)
+                                this.headers = mediaHeaders
+                            }
+                        )
+                    }
             }
         } catch (e: Exception) {
             Log.e(DEBUG_TAG, "extractor=Cast failed player=$url", e)
