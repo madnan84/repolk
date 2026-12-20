@@ -197,7 +197,16 @@ object HydraxProxy {
         expectedVirtualSize: Long?,
         sourceId: String
     ): PartMap? {
-        val candidates = listOfNotNull(realUrl, fallbackUrl?.takeIf { it.isNotBlank() && it != realUrl })
+        val cleanFallback = fallbackUrl?.takeIf { it.isNotBlank() && it != realUrl }
+        val isFdUrl = realUrl.substringBefore("?").endsWith(".fd", ignoreCase = true)
+        val candidates = if (isFdUrl && cleanFallback != null) {
+            listOf(cleanFallback, realUrl)
+        } else {
+            listOfNotNull(realUrl, cleanFallback)
+        }
+
+        var fallbackSingleChunkMap: PartMap? = null
+
         for (baseCandidate in candidates) {
             val urls = mutableListOf<String>()
             val sizes = mutableListOf<Long>()
@@ -228,15 +237,21 @@ object HydraxProxy {
                     cumulative += size
                 }
                 val map = PartMap(urls, sizes, starts, virtualTotal, isSingleChunk)
+                val hostLabel = runCatching { URI(baseCandidate).host }.getOrDefault("unknown")
                 Log.i(
                     "HydraxProxy",
-                    "sourceMap sourceId=$sourceId base=${URI(baseCandidate).host} " +
+                    "sourceMap sourceId=$sourceId base=$hostLabel " +
                         "parts=${urls.size} sum=$total virtualTotal=$virtualTotal singleChunk=$isSingleChunk"
                 )
-                return map
+                if (!isSingleChunk || urls.size > 1) {
+                    return map
+                }
+                if (fallbackSingleChunkMap == null) {
+                    fallbackSingleChunkMap = map
+                }
             }
         }
-        return null
+        return fallbackSingleChunkMap
     }
 
     private fun getPartMap(
