@@ -592,7 +592,7 @@ open class AbyssExtractor : ExtractorApi() {
 
                     val isFdSource = srcUrl.substringBefore("?").endsWith(".fd", ignoreCase = true) ||
                         path.substringBefore("?").endsWith(".fd", ignoreCase = true)
-                    val displayName = if (isFdSource) "$name (Limited Seek)" else name
+                    val displayName = if (isFdSource) "$name $label (Limited Seek)" else "$name $label"
 
                     emittedCount++
                     callback(
@@ -628,7 +628,7 @@ open class AbyssExtractor : ExtractorApi() {
                     callback(
                         newExtractorLink(
                             source = name,
-                           name = "$name (Limited Seek)",
+                            name = "$name FD (Limited Seek)",
                             url = localProxyUrl,
                             type = ExtractorLinkType.VIDEO
                         ) {
@@ -848,10 +848,6 @@ open class CastExtractor : ExtractorApi() {
         srcUrl: String,
         mediaHeaders: Map<String, String>
     ): Pair<String, Int> {
-        val rawIs4k = rawLabel.contains("2160", ignoreCase = true) ||
-            rawLabel.contains("4k", ignoreCase = true)
-        if (rawIs4k) return "4k" to Qualities.P2160.value
-
         val playlistText = runCatching {
             val res = app.get(srcUrl, headers = mediaHeaders)
             if (res.isSuccessful) res.text else ""
@@ -862,17 +858,21 @@ open class CastExtractor : ExtractorApi() {
             .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }
             .maxOrNull()
 
-        val has4kStream = detectedHeight != null && detectedHeight >= 2160 ||
-            playlistText.contains("2160") ||
-            playlistText.contains("3840x2160") ||
-            srcUrl.contains("_x/master.m3u8", ignoreCase = true)
-
-        if (has4kStream) {
-            return "4k" to Qualities.P2160.value
+        val height = detectedHeight ?: when {
+            rawLabel.contains("2160") || rawLabel.contains("4k", ignoreCase = true) -> 2160
+            rawLabel.contains("1440") -> 1440
+            rawLabel.contains("1080") -> 1080
+            rawLabel.contains("720") -> 720
+            rawLabel.contains("480") -> 480
+            rawLabel.contains("360") -> 360
+            else -> null
         }
 
-        val normalized = detectedHeight?.let { "${it}p" } ?: rawLabel
-        return normalized to labelToQuality(normalized)
+        return if (height != null) {
+            "${height}p" to labelToQuality("${height}p")
+        } else {
+            rawLabel to labelToQuality(rawLabel)
+        }
     }
 
     override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
@@ -917,17 +917,18 @@ open class CastExtractor : ExtractorApi() {
                 val srcUrl = src.url!!
                 val lbl = src.label ?: "HD"
                 val (displayLabel, qualityValue) = resolveCastDisplayLabel(lbl, srcUrl, mediaHeaders)
-                val cleanCastLabel = displayLabel
-    .replace(Regex("(?i)\\b(4k|2160p|1440p|1080p|720p|480p|360p)\\b"), "")
-    .trim()
-val castLinkName = if (cleanCastLabel.isBlank() || cleanCastLabel.equals("HD", true)) "CAST" else "CAST $cleanCastLabel"
-callback(
-    newExtractorLink(name, castLinkName, srcUrl, ExtractorLinkType.M3U8) {
-        this.referer = "$playerOrigin/"
-        this.quality = qualityValue
-        this.headers = mediaHeaders
-    }
-)
+                val castLinkName = if (displayLabel.startsWith("CAST", ignoreCase = true)) {
+                    displayLabel
+                } else {
+                    "CAST $displayLabel"
+                }
+                callback(
+                    newExtractorLink(name, castLinkName, srcUrl, ExtractorLinkType.M3U8) {
+                        this.referer = "$playerOrigin/"
+                        this.quality = qualityValue
+                        this.headers = mediaHeaders
+                    }
+                )
             }
         } catch (e: Exception) { Log.e(DEBUG_TAG, "extractor=Cast failed", e) }
     }
