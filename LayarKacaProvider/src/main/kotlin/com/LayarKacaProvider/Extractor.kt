@@ -55,15 +55,26 @@ data class HydraxMedia(
 )
 
 data class HydraxMp4(
-    @JsonProperty("sources") val sources: List<HydraxSource>? = null
+    @JsonProperty("sources") val sources: List<HydraxSource>? = null,
+    @JsonProperty("fristDatas") val firstDatas: List<HydraxFirstData>? = null
+)
+
+data class HydraxFirstData(
+    @JsonProperty("res_id") val resId: Int? = null,
+    @JsonProperty("size") val size: Long? = null,
+    @JsonProperty("codec") val codec: String? = null,
+    @JsonProperty("url") val url: String? = null,
+    @JsonProperty("partSize") val partSize: Long? = null
 )
 
 data class HydraxSource(
     @JsonProperty("label") val label: String? = null,
+    @JsonProperty("res_id") val resId: Int? = null,
     @JsonProperty("codec") val codec: String? = null,
     @JsonProperty("path") val path: String? = null,
     @JsonProperty("url") val url: String? = null,
-    @JsonProperty("size") val size: Long? = null
+    @JsonProperty("size") val size: Long? = null,
+    @JsonProperty("status") val status: Boolean? = null
 )
 
 data class HowNetworkResponse(
@@ -618,24 +629,35 @@ open class AbyssExtractor : ExtractorApi() {
             val decryptedBytes = cipher.doFinal(mediaStr.toByteArray(Charsets.ISO_8859_1))
             val mediaJson = jsonMapper.readValue(String(decryptedBytes, Charsets.UTF_8), HydraxMedia::class.java)
 
-            val mp4Sources = mediaJson.mp4?.sources
+            val mp4 = mediaJson.mp4
+            val mp4Sources = mp4?.sources.orEmpty()
+            val firstDatas = mp4?.firstDatas.orEmpty()
+            val firstDataByRes = firstDatas.mapNotNull { fd -> fd.resId?.let { it to fd } }.toMap()
 
-            mp4Sources?.forEach { src ->
+            var emittedCount = 0
+
+            mp4Sources.forEach { src ->
+                if (src.status == false) return@forEach
                 val label = src.label ?: "Unknown"
-                val path = src.path ?: ""
-                val baseUrl = src.url ?: ""
+                val path = src.path.orEmpty()
+                val baseUrl = src.url.orEmpty()
+                val fd = src.resId?.let { firstDataByRes[it] }
 
                 val resolvedSrcUrl = when {
                     path.isNotEmpty() && baseUrl.isNotEmpty() ->
                         if (path.startsWith("http")) path else "${baseUrl.trimEnd('/')}/${path.trimStart('/')}"
                     path.startsWith("http") -> path
                     baseUrl.startsWith("http") -> baseUrl
+                    !fd?.url.isNullOrBlank() -> fd!!.url!!
                     else -> ""
                 }
                 if (resolvedSrcUrl.isNotEmpty()) {
                     val srcUrl = resolvedSrcUrl
-
-                    val filename = path.substringAfterLast("/")
+                    val filename = try {
+                        URI(srcUrl).path.substringAfterLast("/")
+                    } catch (_: Exception) {
+                        path.substringAfterLast("/")
+                    }.ifBlank { "media.mp4" }
                     val fnHash = MessageDigest.getInstance("MD5").digest(filename.toByteArray(Charsets.UTF_8))
                     val fnKeyHex = fnHash.joinToString("") { "%02x".format(it) }
                     val sourceId = HydraxProxy.sourceId(srcUrl)
@@ -643,16 +665,18 @@ open class AbyssExtractor : ExtractorApi() {
                     HydraxProxy.start()
 
                     val encodedUrl = Base64.encodeToString(srcUrl.toByteArray(), Base64.URL_SAFE or Base64.NO_WRAP)
-                    val sizeParam = src.size?.takeIf { it > 0L }?.toString().orEmpty()
+                    val totalSize = src.size ?: fd?.size
+                    val sizeParam = totalSize?.takeIf { it > 0L }?.toString().orEmpty()
                     val localProxyUrl =
                         "http://127.0.0.1:${HydraxProxy.port}/?url=$encodedUrl" +
                             "&key=$fnKeyHex&size=$sizeParam&sid=$sourceId"
                     Log.i(
                         "HydraxProxy",
-                        "H3_SOURCE_REGISTER label=$label codec=${src.codec.orEmpty()} " +
-                            "virtualTotal=${src.size ?: "UNKNOWN"} sourceId=$sourceId"
+                        "H3_SOURCE_REGISTER label=$label codec=${src.codec ?: fd?.codec ?: ""} " +
+                            "virtualTotal=${totalSize ?: "UNKNOWN"} sourceId=$sourceId"
                     )
 
+                    emittedCount++
                     callback(
                         newExtractorLink(
                             source = name,
@@ -662,6 +686,41 @@ open class AbyssExtractor : ExtractorApi() {
                         ) {
                             this.referer = pageRef
                             this.quality = labelToQuality(label)
+                        }
+                    )
+                }
+            }
+
+            if (emittedCount == 0 && firstDatas.isNotEmpty()) {
+                firstDatas.forEachIndexed { idx, fd ->
+                    val fdUrl = fd.url?.takeIf { it.startsWith("http") } ?: return@forEachIndexed
+                    val filename = try { URI(fdUrl).path.substringAfterLast("/") } catch (_: Exception) { "fd_$idx.mp4" }
+                        .ifBlank { "fd_$idx.mp4" }
+                    val fnHash = MessageDigest.getInstance("MD5").digest(filename.toByteArray(Charsets.UTF_8))
+                    val fnKeyHex = fnHash.joinToString("") { "%02x".format(it) }
+                    val sourceId = HydraxProxy.sourceId(fdUrl)
+
+                    HydraxProxy.start()
+
+                    val encodedUrl = Base64.encodeToString(fdUrl.toByteArray(), Base64.URL_SAFE or Base64.NO_WRAP)
+                    val sizeParam = fd.size?.takeIf { it > 0L }?.toString().orEmpty()
+                    val localProxyUrl =
+                        "http://127.0.0.1:${HydraxProxy.port}/?url=$encodedUrl" +
+                            "&key=$fnKeyHex&size=$sizeParam&sid=$sourceId"
+                    Log.i(
+                        "HydraxProxy",
+                        "H3_SOURCE_REGISTER_FD idx=$idx codec=${fd.codec.orEmpty()} " +
+                            "virtualTotal=${fd.size ?: "UNKNOWN"} sourceId=$sourceId"
+                    )
+                    callback(
+                        newExtractorLink(
+                            source = name,
+                            name = "$name (FD)",
+                            url = localProxyUrl,
+                            type = ExtractorLinkType.VIDEO
+                        ) {
+                            this.referer = pageRef
+                            this.quality = Qualities.Unknown.value
                         }
                     )
                 }

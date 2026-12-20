@@ -420,11 +420,12 @@ class LayarKacaProvider : MainAPI() {
             }
         }
         if (episodes.isEmpty()) {
+            val epRegex = Regex("(?i)(?:ep(?:isode)?|eps)\\s*(\\d+)")
             document.select("ul.episodes li a, div.mob-list-eps a, .episode-list a, a[href*='episode'], a[href*='season']").forEach { epEl ->
                 val epHref = epEl.attr("href").trim()
                 if (epHref.isNotBlank() && !epHref.startsWith("#")) {
                     val epText = epEl.text().trim().ifEmpty { "Episode ${episodes.size + 1}" }
-                    val epNum = Regex("(?i)(?:ep(?:isode)?|eps)\s*(\d+)").find(epText)?.groupValues?.get(1)?.toIntOrNull()
+                    val epNum = epRegex.find(epText)?.groupValues?.get(1)?.toIntOrNull()
                     episodes.add(newEpisode(fixUrl(epHref)) {
                         this.name = epText
                         this.episode = epNum
@@ -583,7 +584,6 @@ class LayarKacaProvider : MainAPI() {
                     val id = resolvedUrl.substringAfter("/iframe/p2p/").substringBefore("/")
                     HowNetworkExtractor().getUrl("https://cloud.hownetwork.xyz/video.php?id=$id", currentUrl, subtitleCallback, tracedCallback)
                 }
-                // CAST: terima host baru (mfw09.org, gn1r5n.org, weneverbeenfree.com) maupun /iframe3/cast/
                 rawPlayer.contains("/iframe3/cast/", ignoreCase = true) ||
                     hostMatches(resolvedUrl, "mfw09.org") ||
                     hostMatches(resolvedUrl, "gn1r5n.org") ||
@@ -601,7 +601,6 @@ class LayarKacaProvider : MainAPI() {
                     val id = resolvedUrl.substringAfter("/iframe/cast/").substringBefore("/")
                     CastExtractor().getUrl("https://weneverbeenfree.com/e/$id", currentUrl, subtitleCallback, tracedCallback)
                 }
-                // Hydrax / Abyss: pertahankan jalur seek yang sudah stabil
                 (rawPlayer.contains("/iframe3/hydrax/", ignoreCase = true) ||
                     hostMatches(resolvedUrl, "abyssplayer.com") ||
                     hostMatches(resolvedUrl, "abysscdn.com") ||
