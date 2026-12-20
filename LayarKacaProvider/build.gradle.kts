@@ -1,5 +1,5 @@
 // use an integer for version numbers
-version = 17
+version = 18
 
 
 cloudstream {
@@ -7,7 +7,7 @@ cloudstream {
     // All of these properties are optional, you can safely remove them
 
     // description = "Lorem Ipsum"
-    authors = listOf("aldry84")
+    authors = listOf("madnan")
 
     /**
      * Status int as the following:
@@ -24,6 +24,6 @@ cloudstream {
     )
 
 
-    iconUrl = "https://assets.lk21.party/favicons/apple-icon-144x144.png"
+    iconUrl = "https://www.google.com/s2/favicons?domain=https://tv13.lk21official.cc&sz=%size%"
 
 }
