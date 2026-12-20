@@ -191,20 +191,30 @@ object HydraxProxy {
         }
     }
 
+    private fun buildCandidateBases(realUrl: String, fallbackUrl: String?): List<String> {
+        val out = linkedSetOf<String>()
+        val cleanFallback = fallbackUrl?.takeIf { it.isNotBlank() && it != realUrl }
+        val isFdUrl = realUrl.substringBefore("?").endsWith(".fd", ignoreCase = true)
+
+        if (isFdUrl && cleanFallback != null) out.add(cleanFallback)
+        out.add(realUrl)
+        if (cleanFallback != null) out.add(cleanFallback)
+
+        // Jika URL berakhiran .fd dan tidak ada alt, coba derivasi kandidat tanpa .fd
+        if (isFdUrl) {
+            val noFd = realUrl.replace(Regex("(?i)\\.fd(?=($|\\?))"), "")
+            if (noFd.isNotBlank() && noFd != realUrl) out.add(noFd)
+        }
+        return out.toList()
+    }
+
     private fun discoverPartMap(
         realUrl: String,
         fallbackUrl: String?,
         expectedVirtualSize: Long?,
         sourceId: String
     ): PartMap? {
-        val cleanFallback = fallbackUrl?.takeIf { it.isNotBlank() && it != realUrl }
-        val isFdUrl = realUrl.substringBefore("?").endsWith(".fd", ignoreCase = true)
-        val candidates = if (isFdUrl && cleanFallback != null) {
-            listOf(cleanFallback, realUrl)
-        } else {
-            listOfNotNull(realUrl, cleanFallback)
-        }
-
+        val candidates = buildCandidateBases(realUrl, fallbackUrl)
         var fallbackSingleChunkMap: PartMap? = null
 
         for (baseCandidate in candidates) {
@@ -283,7 +293,7 @@ object HydraxProxy {
     }
 
     fun start() {
-        Log.i("HydraxProxy", "H3_MULTIPART_SEEK_FIX_BUILD=20261220_V3")
+        Log.i("HydraxProxy", "H3_MULTIPART_SEEK_FIX_BUILD=20261220_V4")
         if (isRunning) return
         try {
             serverSocket = ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
@@ -377,14 +387,47 @@ object HydraxProxy {
                 return
             }
 
-            // Jika URL .fd hanya menyediakan chunk awal (mis. 16MB) dan user melakukan seek
-            // melewati batas chunk tersebut, kembalikan 416 dengan total virtual agar ExoPlayer
-            // tidak salah mengira file berakhir di 16MB.
             val partIndex = partMap.cumulativeStarts.indices.firstOrNull { idx ->
                 val start = partMap.cumulativeStarts[idx]
                 reqStart >= start && reqStart < start + partMap.partSizes[idx]
             }
             if (partIndex == null) {
+                // Jika single-chunk (.fd saja) dan seek di luar chunk yang dipetakan,
+                // coba probe langsung ke realUrl dengan Range asli (server mungkin mengembalikan 206 atau 416)
+                if (partMap.isSingleChunkOnly) {
+                    val directRangeEnd = reqEnd ?: (partMap.virtualTotalSize - 1L)
+                    val directReq = Request.Builder()
+                        .url(realUrl)
+                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                        .header("Referer", "https://abyssplayer.com/")
+                        .header("Origin", "https://abyssplayer.com")
+                        .header("Accept-Encoding", "identity")
+                        .header("Range", "bytes=$reqStart-$directRangeEnd")
+                        .build()
+                    response = proxyClient.newCall(directReq).execute()
+                    if (response.code == 206) {
+                        val code = response.code
+                        output.write("HTTP/1.1 $code ${response.message}\r\n".toByteArray())
+                        for ((key, value) in response.headers) {
+                            if (key.equals("transfer-encoding", true) ||
+                                key.equals("content-encoding", true) ||
+                                key.equals("connection", true)) continue
+                            output.write("$key: $value\r\n".toByteArray())
+                        }
+                        output.write("Connection: close\r\n\r\n".toByteArray())
+                        output.flush()
+                        val inputStream = response.body.byteStream()
+                        val buffer = ByteArray(32768)
+                        var bytesRead: Int
+                        while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                            output.write(buffer, 0, bytesRead)
+                            output.flush()
+                        }
+                        return
+                    }
+                    response.close()
+                    response = null
+                }
                 Log.w(
                     "HydraxProxy",
                     "[$clientId] seekOutsideMappedParts sourceId=$sourceId reqStart=$reqStart " +
