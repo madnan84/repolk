@@ -577,8 +577,11 @@ class LayarKacaProvider : MainAPI() {
                     CastExtractor().getUrl("https://weneverbeenfree.com/e/$id", currentUrl, subtitleCallback, tracedCallback)
                 }
                 // Hydrax / Abyss: pertahankan jalur seek yang sudah stabil
-                hostMatches(resolvedUrl, "abyssplayer.com") &&
-                    runCatching { Regex("^/[A-Za-z0-9_-]{6,20}/?$").matches(URI(resolvedUrl).path) }.getOrDefault(false) -> {
+                (rawPlayer.contains("/iframe3/hydrax/", ignoreCase = true) ||
+                    hostMatches(resolvedUrl, "abyssplayer.com") ||
+                    hostMatches(resolvedUrl, "abysscdn.com") ||
+                    hostMatches(resolvedUrl, "abyss.to")) &&
+                    !resolvedUrl.contains("/iframe/hydrax/") -> {
                     routedPlayers++
                     AbyssExtractor().getUrl(resolvedUrl, currentUrl, subtitleCallback, tracedCallback)
                 }

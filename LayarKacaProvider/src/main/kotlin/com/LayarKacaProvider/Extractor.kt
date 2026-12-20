@@ -125,7 +125,8 @@ object HydraxProxy {
     private data class PartMap(
         val partSizes: List<Long>,
         val cumulativeStarts: List<Long>,
-        val virtualTotalSize: Long
+        val virtualTotalSize: Long,
+        val isPartial: Boolean
     )
 
     private val partMapCache = ConcurrentHashMap<String, PartMap>()
@@ -234,12 +235,11 @@ object HydraxProxy {
 
         if (sizes.isEmpty()) return null
         if (expectedVirtualSize != null && total != expectedVirtualSize) {
-            Log.e(
+            Log.w(
                 "HydraxProxy",
-                "sourceMapFailed sourceId=$sourceId reason=metadata_not_reached " +
-                    "sum=$total expected=$expectedVirtualSize"
+                "sourceMapPartial sourceId=$sourceId reason=metadata_not_reached " +
+                    "sum=$total expected=$expectedVirtualSize parts=${sizes.size}"
             )
-            return null
         }
 
         val virtualTotal = expectedVirtualSize ?: total
@@ -249,7 +249,8 @@ object HydraxProxy {
             starts.add(cumulative)
             cumulative += size
         }
-        val map = PartMap(sizes.toList(), starts, virtualTotal)
+        val isPartial = expectedVirtualSize != null && total < expectedVirtualSize
+        val map = PartMap(sizes.toList(), starts, virtualTotal, isPartial)
         Log.i(
             "HydraxProxy",
             "sourceMap sourceId=$sourceId virtualTotal=${map.virtualTotalSize} " +
@@ -386,6 +387,53 @@ object HydraxProxy {
                 reqStart >= start && reqStart < start + partMap.partSizes[index]
             }
             if (partIndex == null) {
+                val mappedEnd = partMap.cumulativeStarts.last() + partMap.partSizes.last()
+                if (partMap.isPartial && reqStart >= mappedEnd) {
+                    val lastIdx = partMap.partSizes.lastIndex
+                    val lastStart = partMap.cumulativeStarts[lastIdx]
+                    val lastSize = partMap.partSizes[lastIdx]
+                    val clampedOffset = (reqStart - lastStart).coerceIn(0L, (lastSize - 1L).coerceAtLeast(0L))
+                    val targetUrl = physicalPartUrl(realUrl, lastIdx)
+                    val fallbackRange = "bytes=$clampedOffset-${(lastSize - 1L).coerceAtLeast(0L)}"
+                    Log.w(
+                        "HydraxProxy",
+                        "[$clientId] partialSeekFallback sourceId=$sourceId reqStart=$reqStart " +
+                            "mappedEnd=$mappedEnd fallbackRange=$fallbackRange"
+                    )
+                    val fbReq = Request.Builder()
+                        .url(targetUrl)
+                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                        .header("Referer", "https://abyssplayer.com/")
+                        .header("Origin", "https://abyssplayer.com")
+                        .header("Accept-Encoding", "identity")
+                        .header("Range", fallbackRange)
+                        .build()
+                    response = proxyClient.newCall(fbReq).execute()
+                    if (response.isSuccessful) {
+                        val fbEnd = (reqStart + (lastSize - clampedOffset) - 1L)
+                            .coerceAtMost(partMap.virtualTotalSize - 1L)
+                        output.write("HTTP/1.1 206 Partial Content
+".toByteArray())
+                        output.write("Content-Range: bytes $reqStart-$fbEnd/${partMap.virtualTotalSize}
+".toByteArray())
+                        output.write("Accept-Ranges: bytes
+".toByteArray())
+                        output.write("Connection: close
+
+".toByteArray())
+                        output.flush()
+                        val inputStream = response.body.byteStream()
+                        val buffer = ByteArray(32768)
+                        var bytesRead: Int
+                        while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                            output.write(buffer, 0, bytesRead)
+                            output.flush()
+                        }
+                        return
+                    }
+                    response.close()
+                    response = null
+                }
                 Log.e("HydraxProxy", "[$clientId] sourceMapGap sourceId=$sourceId globalStart=$reqStart")
                 writeRangeNotSatisfiable(output, partMap.virtualTotalSize)
                 return
@@ -582,8 +630,15 @@ open class AbyssExtractor : ExtractorApi() {
                 val path = src.path ?: ""
                 val baseUrl = src.url ?: ""
 
-                if (path.isNotEmpty() && baseUrl.isNotEmpty()) {
-                    val srcUrl = "$baseUrl/$path"
+                val resolvedSrcUrl = when {
+                    path.isNotEmpty() && baseUrl.isNotEmpty() ->
+                        if (path.startsWith("http")) path else "${baseUrl.trimEnd('/')}/${path.trimStart('/')}"
+                    path.startsWith("http") -> path
+                    baseUrl.startsWith("http") -> baseUrl
+                    else -> ""
+                }
+                if (resolvedSrcUrl.isNotEmpty()) {
+                    val srcUrl = resolvedSrcUrl
 
                     val filename = path.substringAfterLast("/")
                     val fnHash = MessageDigest.getInstance("MD5").digest(filename.toByteArray(Charsets.UTF_8))
