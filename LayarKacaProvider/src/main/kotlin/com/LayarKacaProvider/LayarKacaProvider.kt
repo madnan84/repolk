@@ -1113,10 +1113,10 @@ class LayarKacaProvider : MainAPI() {
                 }
                 // Current CAST: actual iframe URL is the source of truth. The
                 // videonode wrapper ID is not the CAST player ID.
-                hostMatches(resolvedUrl, "gn1r5n.org") &&
-                    runCatching {
-                        Regex("^/e/[A-Za-z0-9_-]+/?$").matches(URI(resolvedUrl).path)
-                    }.getOrDefault(false) -> {
+                (rawPlayer.contains("/iframe3/cast/", ignoreCase = true) ||
+                    hostMatches(resolvedUrl, "gn1r5n.org") ||
+                    hostMatches(resolvedUrl, "weneverbeenfree.com")) &&
+                    !resolvedUrl.contains("/iframe/cast/") -> {
                     routedPlayers++
                     Log.d(
                         DEBUG_TAG,
