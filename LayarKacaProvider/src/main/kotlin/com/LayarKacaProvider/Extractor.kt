@@ -275,13 +275,14 @@ object HydraxProxy {
         expectedVirtualSize: Long?,
         sourceId: String
     ): PartMap? {
-        partMapCache[realUrl]?.let { return it }
+        val cacheKey = "$sourceId:${expectedVirtualSize ?: -1L}:$realUrl"
+        partMapCache[cacheKey]?.let { return it }
         return synchronized(partMapCache) {
-            partMapCache[realUrl] ?: discoverPartMap(
+            partMapCache[cacheKey] ?: discoverPartMap(
                 realUrl,
                 expectedVirtualSize,
                 sourceId
-            )?.also { partMapCache[realUrl] = it }
+            )?.also { partMapCache[cacheKey] = it }
         }
     }
 
@@ -399,48 +400,11 @@ object HydraxProxy {
             }
             if (partIndex == null) {
                 val mappedEnd = partMap.cumulativeStarts.last() + partMap.partSizes.last()
-                if (partMap.isPartial && reqStart >= mappedEnd) {
-                    val lastIdx = partMap.partSizes.lastIndex
-                    val lastStart = partMap.cumulativeStarts[lastIdx]
-                    val lastSize = partMap.partSizes[lastIdx]
-                    val clampedOffset = (reqStart - lastStart).coerceIn(0L, (lastSize - 1L).coerceAtLeast(0L))
-                    val targetUrl = physicalPartUrl(realUrl, lastIdx)
-                    val fallbackRange = "bytes=$clampedOffset-${(lastSize - 1L).coerceAtLeast(0L)}"
-                    Log.w(
-                        "HydraxProxy",
-                        "[$clientId] partialSeekFallback sourceId=$sourceId reqStart=$reqStart " +
-                            "mappedEnd=$mappedEnd fallbackRange=$fallbackRange"
-                    )
-                    val fbReq = Request.Builder()
-                        .url(targetUrl)
-                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                        .header("Referer", "https://abyssplayer.com/")
-                        .header("Origin", "https://abyssplayer.com")
-                        .header("Accept-Encoding", "identity")
-                        .header("Range", fallbackRange)
-                        .build()
-                    response = proxyClient.newCall(fbReq).execute()
-                    if (response.isSuccessful) {
-                        val fbEnd = (reqStart + (lastSize - clampedOffset) - 1L)
-                            .coerceAtMost(partMap.virtualTotalSize - 1L)
-                        output.write("HTTP/1.1 206 Partial Content\r\n".toByteArray())
-                        output.write("Content-Range: bytes $reqStart-$fbEnd/${partMap.virtualTotalSize}\r\n".toByteArray())
-                        output.write("Accept-Ranges: bytes\r\n".toByteArray())
-                        output.write("Connection: close\r\n\r\n".toByteArray())
-                        output.flush()
-                        val inputStream = response.body.byteStream()
-                        val buffer = ByteArray(32768)
-                        var bytesRead: Int
-                        while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-                            output.write(buffer, 0, bytesRead)
-                            output.flush()
-                        }
-                        return
-                    }
-                    response.close()
-                    response = null
-                }
-                Log.e("HydraxProxy", "[$clientId] sourceMapGap sourceId=$sourceId globalStart=$reqStart")
+                Log.w(
+                    "HydraxProxy",
+                    "[$clientId] partialSeek416 sourceId=$sourceId isPartial=${partMap.isPartial} " +
+                        "reqStart=$reqStart mappedEnd=$mappedEnd virtualTotal=${partMap.virtualTotalSize}"
+                )
                 writeRangeNotSatisfiable(output, partMap.virtualTotalSize)
                 return
             }
@@ -715,7 +679,7 @@ open class AbyssExtractor : ExtractorApi() {
                     callback(
                         newExtractorLink(
                             source = name,
-                            name = "$name (FD)",
+                            name = "$name (FD - Limited Seek)",
                             url = localProxyUrl,
                             type = ExtractorLinkType.VIDEO
                         ) {
