@@ -592,7 +592,7 @@ open class AbyssExtractor : ExtractorApi() {
 
                     val isFdSource = srcUrl.substringBefore("?").endsWith(".fd", ignoreCase = true) ||
                         path.substringBefore("?").endsWith(".fd", ignoreCase = true)
-                    val displayName = if (isFdSource) "$name $label (Limited Seek)" else "$name $label"
+                    val displayName = if (isFdSource) "$name (Limited Seek)" else name
 
                     emittedCount++
                     callback(
@@ -628,7 +628,7 @@ open class AbyssExtractor : ExtractorApi() {
                     callback(
                         newExtractorLink(
                             source = name,
-                            name = "$name FD (Limited Seek)",
+                           name = "$name (Limited Seek)",
                             url = localProxyUrl,
                             type = ExtractorLinkType.VIDEO
                         ) {
@@ -917,13 +917,17 @@ open class CastExtractor : ExtractorApi() {
                 val srcUrl = src.url!!
                 val lbl = src.label ?: "HD"
                 val (displayLabel, qualityValue) = resolveCastDisplayLabel(lbl, srcUrl, mediaHeaders)
-                callback(
-                    newExtractorLink(name, "CAST $displayLabel", srcUrl, ExtractorLinkType.M3U8) {
-                        this.referer = "$playerOrigin/"
-                        this.quality = qualityValue
-                        this.headers = mediaHeaders
-                    }
-                )
+                val cleanCastLabel = displayLabel
+    .replace(Regex("(?i)\\b(4k|2160p|1440p|1080p|720p|480p|360p)\\b"), "")
+    .trim()
+val castLinkName = if (cleanCastLabel.isBlank() || cleanCastLabel.equals("HD", true)) "CAST" else "CAST $cleanCastLabel"
+callback(
+    newExtractorLink(name, castLinkName, srcUrl, ExtractorLinkType.M3U8) {
+        this.referer = "$playerOrigin/"
+        this.quality = qualityValue
+        this.headers = mediaHeaders
+    }
+)
             }
         } catch (e: Exception) { Log.e(DEBUG_TAG, "extractor=Cast failed", e) }
     }
