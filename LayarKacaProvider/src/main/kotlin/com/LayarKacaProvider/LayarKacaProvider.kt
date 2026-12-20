@@ -124,6 +124,21 @@ class LayarKacaProvider : MainAPI() {
         false
     }
 
+    private fun sourcePriority(link: ExtractorLink): Int {
+        val src = link.source.lowercase()
+        val name = link.name.lowercase()
+        return when {
+            src.contains("cast") || name.contains("cast") -> 0
+            src.contains("playcdn") || name.contains("playcdn") -> 1
+            src.contains("turbovip") || name.contains("turbovip") -> 2
+            src.contains("hownetwork") || name.contains("hownetwork") -> 3
+            (src.contains("abyss") || name.contains("abyss")) &&
+                !name.contains("limited seek", ignoreCase = true) -> 4
+            src.contains("abyss") || name.contains("abyss") -> 5
+            else -> 6
+        }
+    }
+
     private suspend fun resolveVideonode(url: String, pageReferer: String): String? {
         if (!hostMatches(url, "videonode.de")) return url
 
@@ -599,16 +614,15 @@ class LayarKacaProvider : MainAPI() {
             return false
         }
 
-        var emittedMedia = false
+        val collectedLinks = mutableListOf<ExtractorLink>()
         var routedPlayers = 0
         val tracedCallback: (ExtractorLink) -> Unit = { link ->
-            emittedMedia = true
+            collectedLinks.add(link)
             Log.d(
                 DEBUG_TAG,
                 "callback media source=${link.source} name=${link.name} type=${link.type} " +
                     "url=${link.url} referer=${link.referer} headers=${link.headers.keys}"
             )
-            callback(link)
         }
 
         allSources.forEach { rawPlayer ->
@@ -675,8 +689,22 @@ class LayarKacaProvider : MainAPI() {
             }
         }
 
-        Log.d(DEBUG_TAG, "loadLinks done page=$currentUrl routed=$routedPlayers emittedMedia=$emittedMedia")
-        return emittedMedia
+        val orderedLinks = collectedLinks
+            .sortedWith(
+                compareBy<ExtractorLink> { sourcePriority(it) }
+                    .thenByDescending { it.quality }
+            )
+
+        orderedLinks.forEach { link ->
+            callback(link)
+        }
+
+        Log.d(
+            DEBUG_TAG,
+            "loadLinks done page=$currentUrl routed=$routedPlayers emittedMedia=${orderedLinks.isNotEmpty()} " +
+                "order=${orderedLinks.map { it.name }}"
+        )
+        return orderedLinks.isNotEmpty()
     }
 
     override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
