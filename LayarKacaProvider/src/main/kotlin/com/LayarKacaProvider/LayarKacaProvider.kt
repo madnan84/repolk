@@ -132,9 +132,9 @@ class LayarKacaProvider : MainAPI() {
             src.contains("playcdn") || name.contains("playcdn") -> 1
             src.contains("turbovip") || name.contains("turbovip") -> 2
             src.contains("hownetwork") || name.contains("hownetwork") -> 3
-            (src.contains("abyss") || name.contains("abyss")) &&
+            (src.contains("abyss") || name.contains("abyss") || src.contains("hydrax") || name.contains("hydrax")) &&
                 !name.contains("limited seek", ignoreCase = true) -> 4
-            src.contains("abyss") || name.contains("abyss") -> 5
+            src.contains("abyss") || name.contains("abyss") || src.contains("hydrax") || name.contains("hydrax") -> 5
             else -> 6
         }
     }

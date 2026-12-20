@@ -641,7 +641,8 @@ open class AbyssExtractor : ExtractorApi() {
                     )
                 }
             }
-            if (emittedCount == 0) {
+            // Tambahkan sumber HYDRAX (dari LK21.kt) tanpa mengganggu/menimpa sumber Abyss
+            runCatching {
                 extractHydraxViaApi("$mainUrl/?v=$slug", pageRef, subtitleCallback, callback)
             }
         } catch (e: Exception) {
@@ -795,9 +796,9 @@ open class AbyssExtractor : ExtractorApi() {
                 val type = srcObj.optString("type")
                 val q = labelToQuality(type)
                 val isFd = srcUrl.substringBefore("?").endsWith(".fd", ignoreCase = true)
-                val linkName = if (isFd) "$name (Limited Seek)" else name
+                val linkName = if (isFd) "HYDRAX (Limited Seek)" else "HYDRAX"
                 val link = newExtractorLink(
-                    name,
+                    "HYDRAX",
                     linkName,
                     srcUrl,
                     type = ExtractorLinkType.VIDEO
