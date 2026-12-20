@@ -293,7 +293,7 @@ object HydraxProxy {
     }
 
     fun start() {
-        Log.i("HydraxProxy", "H3_DYNAMIC_MULTIPART_BUILD=20261221_DIRECT_SEEK_V5")
+        Log.i("HydraxProxy", "H3_DYNAMIC_MULTIPART_BUILD=20261220_CAST4K_V4")
         if (isRunning) return
         try {
             serverSocket = ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
@@ -592,44 +592,20 @@ open class AbyssExtractor : ExtractorApi() {
 
                     val isFdSource = srcUrl.substringBefore("?").endsWith(".fd", ignoreCase = true) ||
                         path.substringBefore("?").endsWith(".fd", ignoreCase = true)
-                    val isDirectSeekable = !isFdSource && (
-                        srcUrl.contains("/sora/", ignoreCase = true) ||
-                            srcUrl.contains("sssrr.org", ignoreCase = true)
-                        )
+                    val displayName = if (isFdSource) "$name $label (Limited Seek)" else "$name $label"
 
-                    if (isDirectSeekable) {
-                        emittedCount++
-                        Log.i(
-                            "HydraxProxy",
-                            "H3_DIRECT_PLAY label=$label codec=${src.codec ?: fd?.codec ?: ""} sourceId=$sourceId"
-                        )
-                        callback(
-                            newExtractorLink(
-                                source = name,
-                                name = "$name $label",
-                                url = srcUrl,
-                                type = ExtractorLinkType.VIDEO
-                            ) {
-                                this.referer = "$mainUrl/"
-                                this.quality = labelToQuality(label)
-                                this.headers = mapOf("Referer" to "$mainUrl/")
-                            }
-                        )
-                    } else {
-                        val displayName = if (isFdSource) "$name $label (Limited Seek)" else "$name $label"
-                        emittedCount++
-                        callback(
-                            newExtractorLink(
-                                source = name,
-                                name = displayName,
-                                url = localProxyUrl,
-                                type = ExtractorLinkType.VIDEO
-                            ) {
-                                this.referer = pageRef
-                                this.quality = labelToQuality(label)
-                            }
-                        )
-                    }
+                    emittedCount++
+                    callback(
+                        newExtractorLink(
+                            source = name,
+                            name = displayName,
+                            url = localProxyUrl,
+                            type = ExtractorLinkType.VIDEO
+                        ) {
+                            this.referer = pageRef
+                            this.quality = labelToQuality(label)
+                        }
+                    )
                 }
             }
 
@@ -867,7 +843,7 @@ open class CastExtractor : ExtractorApi() {
         else -> Qualities.Unknown.value
     }
 
-    private fun resolveCastDisplayLabel(
+    private suspend fun resolveCastDisplayLabel(
         rawLabel: String,
         srcUrl: String,
         mediaHeaders: Map<String, String>
