@@ -412,15 +412,10 @@ object HydraxProxy {
                     if (response.isSuccessful) {
                         val fbEnd = (reqStart + (lastSize - clampedOffset) - 1L)
                             .coerceAtMost(partMap.virtualTotalSize - 1L)
-                        output.write("HTTP/1.1 206 Partial Content
-".toByteArray())
-                        output.write("Content-Range: bytes $reqStart-$fbEnd/${partMap.virtualTotalSize}
-".toByteArray())
-                        output.write("Accept-Ranges: bytes
-".toByteArray())
-                        output.write("Connection: close
-
-".toByteArray())
+                        output.write("HTTP/1.1 206 Partial Content\r\n".toByteArray())
+                        output.write("Content-Range: bytes $reqStart-$fbEnd/${partMap.virtualTotalSize}\r\n".toByteArray())
+                        output.write("Accept-Ranges: bytes\r\n".toByteArray())
+                        output.write("Connection: close\r\n\r\n".toByteArray())
                         output.flush()
                         val inputStream = response.body.byteStream()
                         val buffer = ByteArray(32768)
