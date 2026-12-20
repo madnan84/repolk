@@ -10,7 +10,6 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import okhttp3.Interceptor
 import org.jsoup.nodes.Element
-import org.jsoup.nodes.Document
 import java.net.URI
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
@@ -95,71 +94,6 @@ class LayarKacaProvider : MainAPI() {
     // =========================================================================
     // RC4 DECRYPT
     // =========================================================================
-    /**
-     * Collect player payloads without depending on one exact LK21 DOM layout.
-     * LK21 has used both #player-list/#player-select and class/data-attribute
-     * variants. Read each possible attribute independently so a placeholder
-     * data-url (for example "#") cannot hide a valid href/value fallback.
-     */
-    private fun extractPlayerPayloads(document: Document): List<String> {
-        val result = linkedSetOf<String>()
-        val playerAttributeNames = listOf(
-            "data-url", "data-src", "data-embed", "data-link", "data-iframe",
-            "data-player", "href", "value", "src"
-        )
-        val playerElementSelector =
-            "a, option, [data-url], [data-src], [data-embed], [data-link], [data-iframe], [data-player]"
-
-        fun isPlayerContext(element: Element): Boolean {
-            fun hasPlayerMarker(node: Element): Boolean {
-                val marker = (node.id() + " " + node.className()).lowercase()
-                return listOf("player", "source", "server", "video").any { marker.contains(it) } ||
-                    node.hasAttr("data-player")
-            }
-            return hasPlayerMarker(element) || element.parents().any { hasPlayerMarker(it) }
-        }
-
-        fun isUsablePayload(value: String): Boolean {
-            val candidate = value.trim()
-            if (candidate.isEmpty() || candidate == "#" || candidate.startsWith("javascript:", true) ||
-                candidate.equals("about:blank", true)) return false
-            if (candidate.startsWith("http://", true) || candidate.startsWith("https://", true) ||
-                candidate.startsWith("//")) return true
-            // Player values may be RC4-encrypted Base64 rather than a URL.
-            return candidate.length >= 16 && candidate.matches(Regex("[A-Za-z0-9+/=_-]+"))
-        }
-
-        // Keep the known selectors first to preserve the site's current order.
-        document.select("ul#player-list li a, select#player-select option").forEach { element ->
-            playerAttributeNames.forEach { attr ->
-                val value = element.attr(attr).trim()
-                if (isUsablePayload(value)) result.add(value)
-            }
-        }
-
-        // Fallback for renamed IDs/classes and data-* based player controls.
-        document.select(playerElementSelector).forEach { element ->
-            val inPlayerContext = isPlayerContext(element)
-            playerAttributeNames.forEach { attr ->
-                val value = element.attr(attr).trim()
-                if (!isUsablePayload(value)) return@forEach
-
-                val isKnownPlayerUrl = value.contains("/iframe3/", true) ||
-                    value.contains("/iframe/", true) ||
-                    value.contains("videonode.de", true) ||
-                    value.contains("playcdn", true) ||
-                    value.contains("turbovip", true) ||
-                    value.contains("hydrax", true) ||
-                    value.contains("abyss", true) ||
-                    value.contains("hownetwork", true) ||
-                    value.contains("cast", true)
-
-                if (inPlayerContext || isKnownPlayerUrl) result.add(value)
-            }
-        }
-        return result.toList()
-    }
-
     private fun decryptRC4(key: String, encryptedBase64: String): String {
         return try {
             val cipher = android.util.Base64.decode(encryptedBase64, android.util.Base64.DEFAULT)
@@ -1051,13 +985,10 @@ class LayarKacaProvider : MainAPI() {
             document = app.get(currentUrl).document
         }
 
-        val playerLinks = extractPlayerPayloads(document)
+        val playerLinks = document.select("ul#player-list li a")
+            .mapNotNull { it.attr("data-url").takeIf { u -> u.isNotBlank() } }
 
-        Log.d(
-            DEBUG_TAG,
-            "loadLinks page=$currentUrl players=${playerLinks.size} " +
-                "playerContainers=${document.select("[id*=player], [class*=player], [id*=source], [class*=source], [id*=server], [class*=server]").size}"
-        )
+        Log.d(DEBUG_TAG, "loadLinks page=$currentUrl players=${playerLinks.size}")
         playerLinks.forEachIndexed { index, raw ->
             Log.d(DEBUG_TAG, "rawPlayer[$index]=$raw")
         }
@@ -1124,8 +1055,7 @@ class LayarKacaProvider : MainAPI() {
 
             when {
                 // Stage 1 CONFIRMED: videonode Turbo resolve ke emturbovid/turbovidhls.
-                rawPlayer.contains("/iframe3/turbovip/", ignoreCase = true) ||
-                    hostMatches(resolvedUrl, "emturbovid.com") ||
+                hostMatches(resolvedUrl, "emturbovid.com") ||
                     hostMatches(resolvedUrl, "turbovidhls.com") -> {
                     routedPlayers++
                     Log.d(DEBUG_TAG, "extractor=TurboVIP resolvedIframe=$resolvedUrl referer=$extractorReferer")
@@ -1154,8 +1084,7 @@ class LayarKacaProvider : MainAPI() {
 
                 // P1E CONFIRMED: current P2P tetap memakai host playcdn.de,
                 // tetapi player URL sekarang opaque (/slug?...), bukan /video.php.
-                rawPlayer.contains("/iframe3/p2p/", ignoreCase = true) ||
-                    hostMatches(resolvedUrl, "playcdn.de") -> {
+                hostMatches(resolvedUrl, "playcdn.de") -> {
                     routedPlayers++
                     Log.d(
                         DEBUG_TAG,
@@ -1184,10 +1113,18 @@ class LayarKacaProvider : MainAPI() {
                 }
                 // Current CAST: actual iframe URL is the source of truth. The
                 // videonode wrapper ID is not the CAST player ID.
-                (rawPlayer.contains("/iframe3/cast/", ignoreCase = true) ||
+                (
                     hostMatches(resolvedUrl, "gn1r5n.org") ||
-                    hostMatches(resolvedUrl, "weneverbeenfree.com")) &&
-                    !resolvedUrl.contains("/iframe/cast/") -> {
+                        (
+                            hostMatches(rawPlayer, "videonode.de") &&
+                                runCatching {
+                                    Regex("^/iframe3/cast/[^/]+/?$").matches(URI(rawPlayer).path)
+                                }.getOrDefault(false)
+                        )
+                    ) &&
+                    runCatching {
+                        Regex("^/e/[A-Za-z0-9_-]+/?$").matches(URI(resolvedUrl).path)
+                    }.getOrDefault(false) -> {
                     routedPlayers++
                     Log.d(
                         DEBUG_TAG,
@@ -1217,12 +1154,10 @@ class LayarKacaProvider : MainAPI() {
 
                 // Current Hydrax: gunakan actual nested iframe dari videonode.
                 // Wrapper ID bukan slug Abyss dan tidak boleh dipakai extractor.
-                (rawPlayer.contains("/iframe3/hydrax/", ignoreCase = true) ||
-                    hostMatches(resolvedUrl, "abyssplayer.com") ||
-                    hostMatches(resolvedUrl, "abysscdn.com") ||
-                    hostMatches(resolvedUrl, "abyss.to") ||
-                    hostMatches(resolvedUrl, "short.icu")) &&
-                    !resolvedUrl.contains("/iframe/hydrax/") -> {
+                hostMatches(resolvedUrl, "abyssplayer.com") &&
+                    runCatching {
+                        Regex("^/[A-Za-z0-9_-]{6,20}/?$").matches(URI(resolvedUrl).path)
+                    }.getOrDefault(false) -> {
                     routedPlayers++
                     val resolvedHost = runCatching { URI(resolvedUrl).host }.getOrNull().orEmpty()
                     Log.d(
