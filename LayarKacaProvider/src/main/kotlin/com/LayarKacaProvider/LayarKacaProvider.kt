@@ -319,7 +319,8 @@ class LayarKacaProvider : MainAPI() {
     private fun toSearchResult(element: Element): SearchResponse? {
         val rawTitle = element.select("h3.poster-title, h2.entry-title, h1.page-title, div.title").text().trim()
         if (rawTitle.isEmpty()) return null
-        val href = fixUrl(element.select("a").first()?.attr("href") ?: return null)
+        val rawHref = element.select("a").first()?.attr("href") ?: return null
+        val href = fixUrl(rawHref)
         val imgElement = element.select("img").first()
         val rawPoster = imgElement?.attr("data-src")?.takeIf { it.isNotBlank() } ?: imgElement?.attr("data-lazy-src")?.takeIf { it.isNotBlank() } ?: imgElement?.attr("src")
         val posterUrl = fixPosterUrl(rawPoster)
@@ -329,7 +330,9 @@ class LayarKacaProvider : MainAPI() {
         val quality = getQualityFromString(element.select("span.label").text())
         val rating = parsePosterRating(element)
         if (rating != null) ratingCacheKey(href)?.let { posterRatingCache[it] = rating }
-        val isSeries = element.select("span.episode").isNotEmpty() || element.selectFirst("span.duration")?.text()?.contains("S.") == true
+        val isSeries = rawHref.contains("/nontondrama", ignoreCase = true) ||
+            element.select("span.episode").isNotEmpty() ||
+            element.selectFirst("span.duration")?.text()?.contains("S.") == true
 
         return if (isSeries) {
             newTvSeriesSearchResponse(displayTitle, href, TvType.TvSeries) { this.posterUrl = posterUrl; this.quality = quality; this.year = year; this.score = Score.from10(rating) }
@@ -378,21 +381,57 @@ class LayarKacaProvider : MainAPI() {
         var cleanUrl = fixUrl(url)
         var response = app.get(cleanUrl)
         var document = response.document
+
+        if (cleanUrl.contains("/nontondrama", ignoreCase = true)) {
+            val query = try { URI(cleanUrl).query.orEmpty() } catch (_: Exception) { cleanUrl.substringAfter("?", "") }
+            val pageSlug = query.split("&")
+                .firstOrNull { it.startsWith("page=", ignoreCase = true) }
+                ?.substringAfter("=")
+                ?.trim()
+                .orEmpty()
+            if (pageSlug.isNotBlank() && !pageSlug.contains("/")) {
+                val dramaCandidates = listOf(
+                    "https://tv4.nontondrama.my/$pageSlug",
+                    "https://nontondrama.my/$pageSlug",
+                    "$mainUrl/nontondrama?page=$pageSlug"
+                )
+                for (candidate in dramaCandidates) {
+                    val res = app.get(candidate)
+                    val doc = res.document
+                    if (res.isSuccessful && !doc.title().contains("Loading", true) &&
+                        doc.selectFirst("h1.entry-title, h1.page-title, div.movie-info h1, script#season-data") != null
+                    ) {
+                        cleanUrl = candidate
+                        response = res
+                        document = doc
+                        break
+                    }
+                }
+            }
+        }
+
         if (document.title().contains("Loading", true) || document.select("#loading").isNotEmpty()) {
             val path = try { URI(cleanUrl).path } catch (_: Exception) { "" }
-            cleanUrl = "$mainUrl$path"
-            response = app.get(cleanUrl)
+            val fallbackUrl = if (cleanUrl.contains("nontondrama", true)) {
+                "https://tv4.nontondrama.my$path"
+            } else {
+                "$mainUrl$path"
+            }
+            response = app.get(fallbackUrl)
             document = response.document
+            cleanUrl = fallbackUrl
         }
-        val seriesRedirectBtn = document.select("a:contains(Buka Sekarang), a.btn:contains(Nontondrama), a[href*='nontondrama'], a[href*='series']").first()
-        if (seriesRedirectBtn != null) {
-            val nextHref = seriesRedirectBtn.attr("href").trim()
+
+        val explicitRedirectBtn = document.select("a:contains(Buka Sekarang), a.btn:contains(Nontondrama)").first()
+        if (explicitRedirectBtn != null) {
+            val nextHref = explicitRedirectBtn.attr("href").trim()
             if (nextHref.isNotEmpty() && !nextHref.startsWith("#")) {
                 cleanUrl = fixUrl(nextHref)
                 response = app.get(cleanUrl)
                 document = response.document
             }
         }
+
         val rawTitle = document.select("h1.entry-title, h1.page-title, div.movie-info h1, h1").text().trim()
             .ifEmpty { document.select("meta[property='og:title']").attr("content").trim() }
         val title = getCleanTitle(rawTitle).ifEmpty { rawTitle.ifEmpty { "Untitled" } }
@@ -479,9 +518,31 @@ class LayarKacaProvider : MainAPI() {
         var response = app.get(currentUrl)
         var document = response.document
 
+        if (currentUrl.contains("/nontondrama", ignoreCase = true)) {
+            val query = try { URI(currentUrl).query.orEmpty() } catch (_: Exception) { currentUrl.substringAfter("?", "") }
+            val pageSlug = query.split("&")
+                .firstOrNull { it.startsWith("page=", ignoreCase = true) }
+                ?.substringAfter("=")
+                ?.trim()
+                .orEmpty()
+            if (pageSlug.isNotBlank() && !pageSlug.contains("/")) {
+                val candidate = "https://tv4.nontondrama.my/$pageSlug"
+                val res = app.get(candidate)
+                if (res.isSuccessful && res.document.selectFirst("ul#player-list li a") != null) {
+                    currentUrl = candidate
+                    response = res
+                    document = res.document
+                }
+            }
+        }
+
         if (document.title().contains("Loading", ignoreCase = true) || document.select("#loading").isNotEmpty()) {
             val path = try { URI(currentUrl).path } catch (e: Exception) { "" }
-            currentUrl = "https://tv4.nontondrama.my$path"
+            currentUrl = if (currentUrl.contains("nontondrama", true)) {
+                "https://tv4.nontondrama.my$path"
+            } else {
+                "$mainUrl$path"
+            }
             response = app.get(currentUrl)
             document = response.document
         }
@@ -489,10 +550,6 @@ class LayarKacaProvider : MainAPI() {
         val redirectButton = document.select("a:contains(Buka Sekarang), a.btn:contains(Nontondrama)").first()
         if (redirectButton != null && redirectButton.attr("href").isNotEmpty()) {
             currentUrl = fixUrl(redirectButton.attr("href"))
-            if (currentUrl.contains("series") || currentUrl.contains("nontondrama")) {
-                val path = try { URI(currentUrl).path } catch (e: Exception) { "" }
-                currentUrl = "https://tv4.nontondrama.my$path"
-            }
             document = app.get(currentUrl).document
         }
 
