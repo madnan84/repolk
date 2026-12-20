@@ -592,7 +592,7 @@ open class AbyssExtractor : ExtractorApi() {
 
                     val isFdSource = srcUrl.substringBefore("?").endsWith(".fd", ignoreCase = true) ||
                         path.substringBefore("?").endsWith(".fd", ignoreCase = true)
-                    val displayName = if (isFdSource) "$name $label (Limited Seek)" else "$name $label"
+                    val displayName = if (isFdSource) "$name (Limited Seek)" else name
 
                     emittedCount++
                     callback(
@@ -628,7 +628,7 @@ open class AbyssExtractor : ExtractorApi() {
                     callback(
                         newExtractorLink(
                             source = name,
-                            name = "$name FD (Limited Seek)",
+                            name = "$name (Limited Seek)",
                             url = localProxyUrl,
                             type = ExtractorLinkType.VIDEO
                         ) {
@@ -917,11 +917,7 @@ open class CastExtractor : ExtractorApi() {
                 val srcUrl = src.url!!
                 val lbl = src.label ?: "HD"
                 val (displayLabel, qualityValue) = resolveCastDisplayLabel(lbl, srcUrl, mediaHeaders)
-                val castLinkName = if (displayLabel.startsWith("CAST", ignoreCase = true)) {
-                    displayLabel
-                } else {
-                    "CAST $displayLabel"
-                }
+                val castLinkName = "CAST"
                 callback(
                     newExtractorLink(name, castLinkName, srcUrl, ExtractorLinkType.M3U8) {
                         this.referer = "$playerOrigin/"
