@@ -1,6 +1,6 @@
 {
-  "name": "RepoGratis",
-  "description": "CloudStream Premium Repository",
+  "name": "LK21",
+  "description": "CloudStream Layarkaca21 Repository",
   "manifestVersion": 1,
   "pluginLists": [
     "https://raw.githubusercontent.com/madnan84/repolk/builds/plugins.json"
