@@ -283,20 +283,50 @@ class LayarKacaProvider : MainAPI() {
     private fun parseDurationMinutes(rawDuration: String?): Int? {
         val text = rawDuration?.trim().orEmpty()
         if (text.isEmpty()) return null
-        if (Regex("(?i)^S(?:eason)?\\.?\\s*\\d+$").matches(text)) return null
-        Regex("\\b(\\d{1,2}):(\\d{2})(?::(\\d{2}))?\\b").find(text)?.let { m ->
+        if (Regex("(?i)^S(?:eason)?\.?\s*\d+$").matches(text)) return null
+        // Format ISO-8601: PT1H52M / PT112M
+        Regex("(?i)PT(?:(\d{1,2})H)?(?:(\d{1,3})M)?").find(text)?.let { m ->
+            val h = m.groupValues[1].toIntOrNull() ?: 0
+            val min = m.groupValues[2].toIntOrNull() ?: 0
+            val total = h * 60 + min
+            if (total in 10..600) return total
+        }
+        // Format 1h 52m / 1j 52m
+        Regex("(?i)\b(\d{1,2})\s*(?:h|j|jam|hr|hours?)\s*(\d{1,2})?\s*(?:m|min|menit)?\b").find(text)?.let { m ->
+            val h = m.groupValues[1].toIntOrNull() ?: 0
+            val min = m.groupValues[2].toIntOrNull() ?: 0
+            val total = h * 60 + min
+            if (total in 10..600) return total
+        }
+        // Format 01:52 atau 01:52:00
+        Regex("\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b").find(text)?.let { m ->
             val total = (m.groupValues[1].toIntOrNull() ?: 0) * 60 + (m.groupValues[2].toIntOrNull() ?: 0)
             if (total in 10..600) return total
         }
-        Regex("(?i)\\b(\\d{1,3})\\s*(?:min|menit)\\b").find(text)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 10..600 }?.let { return it }
+        // Format 112 min / 112 menit / 112m
+        Regex("(?i)\b(\d{1,3})\s*(?:min|menit|m)\b").find(text)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 10..600 }?.let { return it }
         return null
+    }
+
+    private fun formatMovieDurationBadge(minutes: Int?): String? {
+        val m = minutes?.takeIf { it > 0 } ?: return null
+        val h = m / 60
+        val rem = m % 60
+        return if (h > 0) {
+            if (rem > 0) "${h}j ${rem}m" else "${h}j"
+        } else {
+            "${rem}m"
+        }
     }
 
     private fun extractDetailDurationMinutes(document: org.jsoup.nodes.Document, detailScope: Element?): Int? {
         val scopedCandidates = listOfNotNull(
             detailScope?.selectFirst("span.duration, div.duration, [itemprop='duration']")?.let { it.text().trim().ifEmpty { it.attr("content").trim() } },
+            document.selectFirst("span.duration, div.duration, [itemprop='duration']")?.let { it.text().trim().ifEmpty { it.attr("content").trim() } },
             detailScope?.selectFirst("div.info-tag")?.text(),
-            detailScope?.selectFirst("div.detail")?.text()
+            detailScope?.selectFirst("div.detail")?.text(),
+            document.selectFirst("div.detail p:contains(Durasi), div.detail p:contains(Runtime)")?.text(),
+            document.selectFirst("meta[property='video:duration']")?.attr("content")
         )
         for (candidate in scopedCandidates) parseDurationMinutes(candidate)?.let { return it }
         return null
@@ -514,10 +544,17 @@ class LayarKacaProvider : MainAPI() {
                 if (!finalTrailerUrl.isNullOrEmpty()) this.trailers.add(TrailerData(finalTrailerUrl, null, false))
             }
         } else {
+            val movieDurationMinutes = extractDetailDurationMinutes(document, detailScope)
+            val durationBadge = formatMovieDurationBadge(movieDurationMinutes)
+            val movieTags = if (durationBadge != null && tags.none { it.contains("menit", true) || Regex("\\b\\d+j(?:\\s*\\d+m)?\\b").containsMatchIn(it) }) {
+                listOf(durationBadge) + tags
+            } else {
+                tags
+            }
             newMovieLoadResponse(displayTitle, cleanUrl, TvType.Movie, cleanUrl) {
                 this.posterUrl = tmdbPoster ?: fallbackPoster; this.backgroundPosterUrl = tmdbBackdrop ?: tmdbPoster ?: fallbackPoster
-                this.plot = plot; this.year = year; this.score = Score.from10(ratingValue); this.duration = extractDetailDurationMinutes(document, detailScope)
-                this.tags = tags; this.actors = actors; this.recommendations = movieRecommendations
+                this.plot = plot; this.year = year; this.score = Score.from10(ratingValue); this.duration = movieDurationMinutes
+                this.tags = movieTags; this.actors = actors; this.recommendations = movieRecommendations
                 if (!finalTrailerUrl.isNullOrEmpty()) this.trailers.add(TrailerData(finalTrailerUrl, null, false))
             }
         }
