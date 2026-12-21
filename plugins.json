@@ -1,0 +1,23 @@
+[
+    {
+        "url": "https://raw.githubusercontent.com/madnan84/repolk/builds/LayarKacaProvider.cs3",
+        "status": 1,
+        "version": 3,
+        "name": "LayarKacaProvider",
+        "internalName": "LayarKacaProvider",
+        "authors": [
+            "madnan"
+        ],
+        "fileSize": 117814,
+        "repositoryUrl": "https://github.com/madnan84/repolk",
+        "language": "id",
+        "tvTypes": [
+            "AsianDrama",
+            "TvSeries",
+            "Movie"
+        ],
+        "iconUrl": "https://www.google.com/s2/favicons?domain=https://tv13.lk21official.cc&sz=%size%",
+        "apiVersion": 1,
+        "fileHash": "sha256-cc509783842d1621a403fe9d55d215905ddcc6ac982a79db60fe366908aa2dcf"
+    }
+]
