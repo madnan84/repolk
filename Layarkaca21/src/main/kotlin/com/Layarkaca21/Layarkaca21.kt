@@ -278,9 +278,8 @@ class LayarKacaProvider : MainAPI() {
     private fun extractDetailRating(document: org.jsoup.nodes.Document, detailScope: Element?): Double? {
         val scopedCandidates = listOfNotNull(
             detailScope?.selectFirst("[itemprop='ratingValue']")?.let { it.attr("content").trim().ifEmpty { it.text().trim() } },
-            detailScope?.selectFirst("span.rating-value, div.rating-value, span.rating-number")?.text(),
-            detailScope?.selectFirst("span.rating")?.text(),
-            document.selectFirst("span.rating-number")?.text()
+            detailScope?.selectFirst("span.rating-value, div.rating-value")?.text(),
+            detailScope?.selectFirst("span.rating")?.text()
         )
         for (candidate in scopedCandidates) parseRatingValue(candidate)?.let { return it }
         return null
