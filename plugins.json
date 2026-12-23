@@ -1,14 +1,14 @@
 [
     {
-        "url": "https://raw.githubusercontent.com/madnan84/repolk/builds/LayarKacaProvider.cs3",
+        "url": "https://raw.githubusercontent.com/madnan84/repolk/builds/Layarkaca21.cs3",
         "status": 1,
-        "version": 4,
-        "name": "LayarKacaProvider",
-        "internalName": "LayarKacaProvider",
+        "version": 1,
+        "name": "Layarkaca21",
+        "internalName": "Layarkaca21",
         "authors": [
             "madnan"
         ],
-        "fileSize": 118732,
+        "fileSize": 113750,
         "repositoryUrl": "https://github.com/madnan84/repolk",
         "language": "id",
         "tvTypes": [
@@ -18,6 +18,6 @@
         ],
         "iconUrl": "https://www.google.com/s2/favicons?domain=https://tv13.lk21official.cc&sz=%size%",
         "apiVersion": 1,
-        "fileHash": "sha256-b485293cb5d5418f0bcb061717c4e3732c6ee039b424cd98d70e02006715013c"
+        "fileHash": "sha256-ff8bda67e1d941b0bf0d44e060fbf12cc45de2bb75b800135ad48d32c637fede"
     }
 ]
