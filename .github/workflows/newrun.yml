@@ -18,8 +18,8 @@ permissions:
 
 env:
   # Ubah sesuai selera, dipakai kalau repo.json perlu dibuat ulang
-  REPO_NAME: "RepoGratis"
-  REPO_DESC: "CloudStream Premium Repository"
+  REPO_NAME: "LK21"
+  REPO_DESC: "Layarkaca21 CloudStream Repository"
 
 jobs:
   build:
