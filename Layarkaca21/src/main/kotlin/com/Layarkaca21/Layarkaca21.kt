@@ -27,7 +27,7 @@ class LayarKacaProvider : MainAPI() {
     }
 
     override var mainUrl = "https://tv14.lk21official.cc"
-    override var name = "LayarKaca21"
+    override var name = "Layarkaca21"
     override val hasMainPage = true
     override var lang = "id"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
@@ -457,8 +457,8 @@ class LayarKacaProvider : MainAPI() {
                 .orEmpty()
             if (pageSlug.isNotBlank() && !pageSlug.contains("/")) {
                 val dramaCandidates = listOf(
-                    "https://tv1.nontondrama.my/$pageSlug",
-                    "https://nontondrama.my/$pageSlug",
+                    "https://tv1.nontondrama.vip/$pageSlug",
+                    "https://nontondrama.vip/$pageSlug",
                     "$mainUrl/nontondrama?page=$pageSlug"
                 )
                 for (candidate in dramaCandidates) {
@@ -479,7 +479,7 @@ class LayarKacaProvider : MainAPI() {
         if (document.title().contains("Loading", true) || document.select("#loading").isNotEmpty()) {
             val path = try { URI(cleanUrl).path } catch (_: Exception) { "" }
             val fallbackUrl = if (cleanUrl.contains("nontondrama", true)) {
-                "https://tv1.nontondrama.my$path"
+                "https://tv1.nontondrama.vip$path"
             } else {
                 "$mainUrl$path"
             }
@@ -600,7 +600,7 @@ class LayarKacaProvider : MainAPI() {
                 ?.trim()
                 .orEmpty()
             if (pageSlug.isNotBlank() && !pageSlug.contains("/")) {
-                val candidate = "https://tv4.nontondrama.my/$pageSlug"
+                val candidate = "https://tv1.nontondrama.vip/$pageSlug"
                 val res = app.get(candidate)
                 if (res.isSuccessful && res.document.selectFirst("ul#player-list li a") != null) {
                     currentUrl = candidate
@@ -613,7 +613,7 @@ class LayarKacaProvider : MainAPI() {
         if (document.title().contains("Loading", ignoreCase = true) || document.select("#loading").isNotEmpty()) {
             val path = try { URI(currentUrl).path } catch (e: Exception) { "" }
             currentUrl = if (currentUrl.contains("nontondrama", true)) {
-                "https://tv4.nontondrama.my$path"
+                "https://tv1.nontondrama.vip$path"
             } else {
                 "$mainUrl$path"
             }
@@ -635,7 +635,7 @@ class LayarKacaProvider : MainAPI() {
             Log.d(DEBUG_TAG, "rawPlayer[$index]=$raw")
         }
 
-        val host = try { URI(currentUrl).host } catch (e: Exception) { "tv4.nontondrama.my" }
+        val host = try { URI(currentUrl).host } catch (e: Exception) { "tv1.nontondrama.vip" }
         val baseDomain = host?.split(".")?.takeLast(2)?.joinToString(".")
 
         val possibleKeys = listOfNotNull(
@@ -645,8 +645,8 @@ class LayarKacaProvider : MainAPI() {
             "tv7.lk21official.cc", "tv8.lk21official.cc", "tv9.lk21official.cc",
             "tv10.lk21official.cc", "tv11.lk21official.cc", "tv12.lk21official.cc",
             "tv13.lk21official.cc", "tv14.lk21official.cc", "lk21official.cc",
-            "tv1.nontondrama.my", "tv2.nontondrama.my", "tv3.nontondrama.my",
-            "tv4.nontondrama.my", "nontondrama.my",
+            "tv1.nontondrama.vip", "tv2.nontondrama.vip", "tv3.nontondrama.vip",
+            "tv4.nontondrama.vip", "nontondrama.vip",
             "series.lk21.de", "lk21.de", "lk21.party", "gudangvape.com"
         ).distinct()
 
