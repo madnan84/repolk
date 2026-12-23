@@ -28,7 +28,7 @@ class LayarKacaProvider : MainAPI() {
         return path.trimEnd('/').lowercase().takeIf { it.isNotEmpty() }
     }
 
-    override var mainUrl = "https://tv13.lk21official.cc"
+    override var mainUrl = "https://tv14.lk21official.cc"
     override var name = "LayarKaca21"
     override val hasMainPage = true
     override var lang = "id"
@@ -48,8 +48,7 @@ class LayarKacaProvider : MainAPI() {
         "genre/comedy/" to "Comedy Terbaru",
         "country/south-korea/" to "Korea Terbaru",
         "country/thailand/" to "Thailand Terbaru",
-        "country/india/" to "India Terbaru",
-        "release/" to "Daftar Lengkap Film Terbaru"
+        "country/india/" to "India Terbaru"
     )
 
     override var sequentialMainPage = true
@@ -128,13 +127,13 @@ class LayarKacaProvider : MainAPI() {
         val src = link.source.lowercase()
         val name = link.name.lowercase()
         return when {
-            src.contains("cast") || name.contains("cast") -> 0
-            src.contains("playcdn") || name.contains("playcdn") -> 1
-            src.contains("turbovip") || name.contains("turbovip") -> 2
-            src.contains("hownetwork") || name.contains("hownetwork") -> 3
+            src.contains("abyss") || name.contains("abyss") || src.contains("hydrax") || name.contains("hydrax") -> 0
+            src.contains("cast") || name.contains("cast") -> 1
+            src.contains("playcdn") || name.contains("playcdn") -> 2
             (src.contains("abyss") || name.contains("abyss") || src.contains("hydrax") || name.contains("hydrax")) &&
-                !name.contains("limited seek", ignoreCase = true) -> 4
-            src.contains("abyss") || name.contains("abyss") || src.contains("hydrax") || name.contains("hydrax") -> 5
+                !name.contains("limited seek", ignoreCase = true) -> 3
+            src.contains("turbovip") || name.contains("turbovip") -> 4
+            src.contains("hownetwork") || name.contains("hownetwork") -> 5
             else -> 6
         }
     }
@@ -385,7 +384,7 @@ class LayarKacaProvider : MainAPI() {
                 .orEmpty()
             if (pageSlug.isNotBlank() && !pageSlug.contains("/")) {
                 val dramaCandidates = listOf(
-                    "https://tv4.nontondrama.my/$pageSlug",
+                    "https://tv1.nontondrama.my/$pageSlug",
                     "https://nontondrama.my/$pageSlug",
                     "$mainUrl/nontondrama?page=$pageSlug"
                 )
@@ -407,7 +406,7 @@ class LayarKacaProvider : MainAPI() {
         if (document.title().contains("Loading", true) || document.select("#loading").isNotEmpty()) {
             val path = try { URI(cleanUrl).path } catch (_: Exception) { "" }
             val fallbackUrl = if (cleanUrl.contains("nontondrama", true)) {
-                "https://tv4.nontondrama.my$path"
+                "https://tv1.nontondrama.my$path"
             } else {
                 "$mainUrl$path"
             }
@@ -572,7 +571,7 @@ class LayarKacaProvider : MainAPI() {
             "tv4.lk21official.cc", "tv5.lk21official.cc", "tv6.lk21official.cc",
             "tv7.lk21official.cc", "tv8.lk21official.cc", "tv9.lk21official.cc",
             "tv10.lk21official.cc", "tv11.lk21official.cc", "tv12.lk21official.cc",
-            "tv13.lk21official.cc", "lk21official.cc",
+            "tv13.lk21official.cc", "tv14.lk21official.cc", "lk21official.cc",
             "tv1.nontondrama.my", "tv2.nontondrama.my", "tv3.nontondrama.my",
             "tv4.nontondrama.my", "nontondrama.my",
             "series.lk21.de", "lk21.de", "lk21.party", "gudangvape.com"
