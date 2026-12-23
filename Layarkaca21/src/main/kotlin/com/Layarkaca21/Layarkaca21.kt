@@ -285,44 +285,52 @@ class LayarKacaProvider : MainAPI() {
         return null
     }
 
-    private fun parseDurationMinutes(raw: String?): Int? {
+    private fun parseDurationMinutes(raw: String?, strictOnly: Boolean = false): Int? {
         val text = raw?.trim().orEmpty()
         if (text.isEmpty()) return null
 
-        // Format ISO-8601 (contoh: PT1H52M, PT112M)
+        // 1. Format ISO-8601 (contoh: PT3H22M, PT202M)
         Regex("(?i)^PT(?:(\\d+)H)?(?:(\\d+)M)?(?:\\d+S)?$").find(text)?.let { m ->
             val hours = m.groupValues[1].toIntOrNull() ?: 0
             val mins = m.groupValues[2].toIntOrNull() ?: 0
             val total = hours * 60 + mins
-            if (total in 1..600) return total
+            if (total in 15..600) return total
         }
 
-        // Format jam + menit (contoh: 1h 52m, 1j 52m, 1 jam 52 menit)
-        Regex("(?i)(\\d+)\\s*(?:h|hr|hrs|hour|hours|j|jam)\\s*(\\d+)\\s*(?:m|min|mins|minute|minutes|menit)").find(text)?.let { m ->
+        // 2. Format jam + menit (contoh: 3h 22m, 3j 22m, 3 jam 22 menit, 3h22m)
+        Regex("(?i)(\\d+)\\s*(?:h|hr|hrs|hour|hours|j|jam)\\s*(\\d+)\\s*(?:m|min|mins|minute|minutes|menit)\\b").find(text)?.let { m ->
             val hours = m.groupValues[1].toIntOrNull() ?: 0
             val mins = m.groupValues[2].toIntOrNull() ?: 0
             val total = hours * 60 + mins
-            if (total in 1..600) return total
+            if (total in 15..600) return total
         }
 
-        // Format jam saja (contoh: 2h, 2 jam)
-        Regex("(?i)\\b(\\d+)\\s*(?:h|hr|hrs|hour|hours|j|jam)\\b").find(text)?.let { m ->
-            val total = (m.groupValues[1].toIntOrNull() ?: 0) * 60
-            if (total in 1..600) return total
-        }
-
-        // Format menit saja (contoh: 112 min, 112 menit, 112m)
-        Regex("(?i)\\b(\\d+)\\s*(?:m|min|mins|minute|minutes|menit)\\b").find(text)?.let { m ->
-            val total = m.groupValues[1].toIntOrNull() ?: 0
-            if (total in 1..600) return total
-        }
-
-        // Format HH:MM:SS atau H:MM (contoh: 01:52:00 atau 1:52)
+        // 3. Format HH:MM:SS atau H:MM (contoh: 03:22:00 atau 3:22)
         Regex("\\b(\\d{1,2}):(\\d{2})(?::\\d{2})?\\b").find(text)?.let { m ->
             val hours = m.groupValues[1].toIntOrNull() ?: 0
             val mins = m.groupValues[2].toIntOrNull() ?: 0
             val total = hours * 60 + mins
-            if (total in 1..600) return total
+            if (total in 15..600) return total
+        }
+
+        // 4. Format menit eksplisit (contoh: 202 min, 202 menit)
+        Regex("(?i)\\b(\\d{2,3})\\s*(?:min|mins|minute|minutes|menit)\\b").find(text)?.let { m ->
+            val total = m.groupValues[1].toIntOrNull() ?: 0
+            if (total in 15..600) return total
+        }
+
+        if (strictOnly) return null
+
+        // 5. Format jam saja (contoh: 2h, 2 jam)
+        Regex("(?i)\\b(\\d+)\\s*(?:h|hr|hrs|hour|hours|j|jam)\\b").find(text)?.let { m ->
+            val total = (m.groupValues[1].toIntOrNull() ?: 0) * 60
+            if (total in 15..600) return total
+        }
+
+        // 6. Format 'm' huruf kecil saja (menghindari '1M' views), minimal 15 menit
+        Regex("\\b(\\d{2,3})\\s*m\\b").find(text)?.let { m ->
+            val total = m.groupValues[1].toIntOrNull() ?: 0
+            if (total in 15..600) return total
         }
 
         return null
@@ -330,24 +338,42 @@ class LayarKacaProvider : MainAPI() {
 
     private fun extractDetailDuration(document: org.jsoup.nodes.Document, detailScope: Element?): Int? {
         val candidates = mutableListOf<String>()
-        val scopes = listOfNotNull(detailScope, document)
 
-        for (scope in scopes) {
-            scope.select("[itemprop='duration']").forEach { el ->
+        // Prioritas 1: Schema itemprop="duration" di halaman utama
+        document.select("[itemprop='duration']").forEach { el ->
+            if (el.parents().none { it.className().contains("related", true) || it.className().contains("widget", true) }) {
                 el.attr("content").trim().takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
                 el.text().trim().takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
             }
-            scope.select("span.duration, div.duration, span.runtime, div.runtime").forEach { el ->
-                el.text().trim().takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
-            }
-            scope.select("div.info-tag span, div.movie-info span, div.detail p:contains(Durasi), div.movie-info p:contains(Durasi), tr:contains(Durasi) td").forEach { el ->
+        }
+
+        // Prioritas 2: Elemen khusus durasi di dalam area detail film
+        val scope = detailScope ?: document.selectFirst("main, article, div#content") ?: document
+        scope.select("span.duration, div.duration, span.runtime, div.runtime").forEach { el ->
+            if (el.parents().none { it.className().contains("related", true) || it.className().contains("widget", true) }) {
                 el.text().trim().takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
             }
         }
 
-        for (candidate in candidates.distinct()) {
-            parseDurationMinutes(candidate)?.let { return it }
+        // Prioritas 3: Tag info & baris "Durasi" di area detail film
+        scope.select("div.info-tag span, div.movie-info span, div.detail p:contains(Durasi), div.movie-info p:contains(Durasi), tr:contains(Durasi) td").forEach { el ->
+            if (el.parents().none { it.className().contains("related", true) || it.className().contains("widget", true) }) {
+                el.text().trim().takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
+            }
         }
+
+        val uniqueCandidates = candidates.distinct()
+
+        // Tahap 1: Cari format durasi yang paling pasti dulu (3h 22m, 3:22, 202 min, PT3H22M)
+        for (candidate in uniqueCandidates) {
+            parseDurationMinutes(candidate, strictOnly = true)?.let { return it }
+        }
+
+        // Tahap 2: Fallback ke format jam/menit tunggal (minimal 15 menit)
+        for (candidate in uniqueCandidates) {
+            parseDurationMinutes(candidate, strictOnly = false)?.let { return it }
+        }
+
         return null
     }
 
