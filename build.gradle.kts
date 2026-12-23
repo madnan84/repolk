@@ -56,7 +56,7 @@ subprojects {
     cloudstream {
         setRepo(
             System.getenv("GITHUB_REPOSITORY")
-                ?: "https://github.com/michat88/free_repo"
+                ?: "https://github.com/madnan84/repolk"
         )
 
         authors = listOf("trinityzanetamanu")
