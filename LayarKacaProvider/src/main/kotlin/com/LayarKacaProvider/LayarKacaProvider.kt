@@ -280,58 +280,6 @@ class LayarKacaProvider : MainAPI() {
         return cleanUrl.replace(Regex("-\\d{2,4}x\\d{2,4}"), "")
     }
 
-    private fun parseDurationMinutes(rawDuration: String?): Int? {
-        val text = rawDuration?.trim().orEmpty()
-        if (text.isEmpty()) return null
-        if (Regex("""(?i)^S(?:eason)?\.?\s*\d+$""").matches(text)) return null
-        // Format ISO-8601: PT1H52M / PT112M
-        Regex("""(?i)PT(?:(\d{1,2})H)?(?:(\d{1,3})M)?""").find(text)?.let { m ->
-            val h = m.groupValues[1].toIntOrNull() ?: 0
-            val min = m.groupValues[2].toIntOrNull() ?: 0
-            val total = h * 60 + min
-            if (total in 10..600) return total
-        }
-        // Format 1h 52m / 1j 52m
-        Regex("""(?i)\b(\d{1,2})\s*(?:h|j|jam|hr|hours?)\s*(\d{1,2})?\s*(?:m|min|menit)?\b""").find(text)?.let { m ->
-            val h = m.groupValues[1].toIntOrNull() ?: 0
-            val min = m.groupValues[2].toIntOrNull() ?: 0
-            val total = h * 60 + min
-            if (total in 10..600) return total
-        }
-        // Format 01:52 atau 01:52:00
-        Regex("""\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b""").find(text)?.let { m ->
-            val total = (m.groupValues[1].toIntOrNull() ?: 0) * 60 + (m.groupValues[2].toIntOrNull() ?: 0)
-            if (total in 10..600) return total
-        }
-        // Format 112 min / 112 menit / 112m
-        Regex("""(?i)\b(\d{1,3})\s*(?:min|menit|m)\b""").find(text)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 10..600 }?.let { return it }
-        return null
-    }
-
-    private fun formatMovieDurationBadge(minutes: Int?): String? {
-        val m = minutes?.takeIf { it > 0 } ?: return null
-        val h = m / 60
-        val rem = m % 60
-        return if (h > 0) {
-            if (rem > 0) "${h}j ${rem}m" else "${h}j"
-        } else {
-            "${rem}m"
-        }
-    }
-
-    private fun extractDetailDurationMinutes(document: org.jsoup.nodes.Document, detailScope: Element?): Int? {
-        val scopedCandidates = listOfNotNull(
-            detailScope?.selectFirst("span.duration, div.duration, [itemprop='duration']")?.let { it.text().trim().ifEmpty { it.attr("content").trim() } },
-            document.selectFirst("span.duration, div.duration, [itemprop='duration']")?.let { it.text().trim().ifEmpty { it.attr("content").trim() } },
-            detailScope?.selectFirst("div.info-tag")?.text(),
-            detailScope?.selectFirst("div.detail")?.text(),
-            document.selectFirst("div.detail p:contains(Durasi), div.detail p:contains(Runtime)")?.text(),
-            document.selectFirst("meta[property='video:duration']")?.attr("content")
-        )
-        for (candidate in scopedCandidates) parseDurationMinutes(candidate)?.let { return it }
-        return null
-    }
-
     private fun parseRatingValue(raw: String?): Double? {
         val text = raw?.trim().orEmpty()
         if (text.isEmpty()) return null
@@ -356,7 +304,8 @@ class LayarKacaProvider : MainAPI() {
     }
 
     data class TmdbSearchResponse(val results: List<TmdbResult>?)
-    data class TmdbResult(val backdrop_path: String?, val poster_path: String?, val release_date: String?, val first_air_date: String?)
+    data class TmdbResult(val id: Int? = null, val backdrop_path: String?, val poster_path: String?, val release_date: String?, val first_air_date: String?)
+    data class TmdbMovieRuntimeResponse(val runtime: Int? = null)
     data class LkSearchResponse(@JsonProperty("totalPages") val totalPages: Int?, @JsonProperty("data") val data: List<LkSearchData>?)
     data class LkSearchData(@JsonProperty("title") val title: String?, @JsonProperty("slug") val slug: String?, @JsonProperty("type") val type: String?, @JsonProperty("poster") val poster: String?, @JsonProperty("quality") val quality: String?, @JsonProperty("year") val year: Int?)
     private data class VideonodeApiResponse(@JsonProperty("embedUrl") val embedUrl: String? = null)
@@ -523,6 +472,7 @@ class LayarKacaProvider : MainAPI() {
         } else recommendations
         var tmdbPoster: String? = null
         var tmdbBackdrop: String? = null
+        var tmdbRuntimeMinutes: Int? = null
         try {
             val encodedTitle = URLEncoder.encode(title, "UTF-8")
             val tmdbRes = app.get("https://api.themoviedb.org/3/search/multi?api_key=1865f43a0549ca50d341dd9ab8b29f49&query=$encodedTitle").parsedSafe<TmdbSearchResponse>()
@@ -530,6 +480,10 @@ class LayarKacaProvider : MainAPI() {
             if (match != null) {
                 tmdbPoster = match.poster_path?.let { "https://image.tmdb.org/t/p/original$it" }
                 tmdbBackdrop = match.backdrop_path?.let { "https://image.tmdb.org/t/p/original$it" }
+                if (episodes.isEmpty() && match.id != null) {
+                    tmdbRuntimeMinutes = app.get("https://api.themoviedb.org/3/movie/${match.id}?api_key=1865f43a0549ca50d341dd9ab8b29f49")
+                        .parsedSafe<TmdbMovieRuntimeResponse>()?.runtime?.takeIf { it > 0 }
+                }
             }
         } catch (_: Exception) {}
         var trailerUrl = document.select("iframe[src*='youtube.com']").attr("src")
@@ -544,17 +498,13 @@ class LayarKacaProvider : MainAPI() {
                 if (!finalTrailerUrl.isNullOrEmpty()) this.trailers.add(TrailerData(finalTrailerUrl, null, false))
             }
         } else {
-            val movieDurationMinutes = extractDetailDurationMinutes(document, detailScope)
-            val durationBadge = formatMovieDurationBadge(movieDurationMinutes)
-            val movieTags = if (durationBadge != null && tags.none { it.contains("menit", true) || Regex("""\b\d+j(?:\s*\d+m)?\b""").containsMatchIn(it) }) {
-                listOf(durationBadge) + tags
-            } else {
-                tags
-            }
+            // Pola durasi mengadopsi AdiXtream (runtime menit -> LoadResponse.duration)
+            val runtimeMinutes = tmdbRuntimeMinutes
             newMovieLoadResponse(displayTitle, cleanUrl, TvType.Movie, cleanUrl) {
                 this.posterUrl = tmdbPoster ?: fallbackPoster; this.backgroundPosterUrl = tmdbBackdrop ?: tmdbPoster ?: fallbackPoster
                 this.plot = plot; this.year = year; this.score = Score.from10(ratingValue)
-                this.tags = movieTags; this.actors = actors; this.recommendations = movieRecommendations
+                this.duration = runtimeMinutes
+                this.tags = tags; this.actors = actors; this.recommendations = movieRecommendations
                 if (!finalTrailerUrl.isNullOrEmpty()) this.trailers.add(TrailerData(finalTrailerUrl, null, false))
             }
         }
