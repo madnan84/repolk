@@ -5,23 +5,21 @@ import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
-import com.lagradost.cloudstream3.utils.Qualities
-import com.lagradost.cloudstream3.utils.ExtractorLinkType
-import com.lagradost.cloudstream3.utils.newExtractorLink
 import okhttp3.Interceptor
 import org.jsoup.nodes.Element
 import java.net.URI
-import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 class LayarKacaProvider : MainAPI() {
     companion object {
         private const val DEBUG_TAG = "LAYARKACA_DEBUG"
         private const val PLAYBACK_UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36"
         private val posterRatingCache = ConcurrentHashMap<String, Double>()
+        private val posterUrlCache = ConcurrentHashMap<String, String>()
     }
 
-    private fun ratingCacheKey(url: String?): String? {
+    private fun cacheKey(url: String?): String? {
         val raw = url?.trim().orEmpty()
         if (raw.isEmpty()) return null
         val path = try { URI(raw).path.orEmpty() } catch (_: Exception) { raw.substringBefore("?").substringBefore("#") }
@@ -121,21 +119,6 @@ class LayarKacaProvider : MainAPI() {
         host == domain || host.endsWith(".$domain")
     } catch (_: Exception) {
         false
-    }
-
-    private fun sourcePriority(link: ExtractorLink): Int {
-        val src = link.source.lowercase()
-        val name = link.name.lowercase()
-        return when {
-            src.contains("abyss") || name.contains("abyss") || src.contains("hydrax") || name.contains("hydrax") -> 0
-            src.contains("cast") || name.contains("cast") -> 1
-            src.contains("playcdn") || name.contains("playcdn") -> 2
-            (src.contains("abyss") || name.contains("abyss") || src.contains("hydrax") || name.contains("hydrax")) &&
-                !name.contains("limited seek", ignoreCase = true) -> 3
-            src.contains("turbovip") || name.contains("turbovip") -> 4
-            src.contains("hownetwork") || name.contains("hownetwork") -> 5
-            else -> 6
-        }
     }
 
     private suspend fun resolveVideonode(url: String, pageReferer: String): String? {
@@ -302,9 +285,72 @@ class LayarKacaProvider : MainAPI() {
         return null
     }
 
-    data class TmdbSearchResponse(val results: List<TmdbResult>?)
-    data class TmdbResult(val id: Int? = null, val backdrop_path: String?, val poster_path: String?, val release_date: String?, val first_air_date: String?)
-    data class TmdbMovieRuntimeResponse(val runtime: Int? = null)
+    private fun parseDurationMinutes(raw: String?): Int? {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return null
+
+        // Format ISO-8601 (contoh: PT1H52M, PT112M)
+        Regex("(?i)^PT(?:(\\d+)H)?(?:(\\d+)M)?(?:\\d+S)?$").find(text)?.let { m ->
+            val hours = m.groupValues[1].toIntOrNull() ?: 0
+            val mins = m.groupValues[2].toIntOrNull() ?: 0
+            val total = hours * 60 + mins
+            if (total in 1..600) return total
+        }
+
+        // Format jam + menit (contoh: 1h 52m, 1j 52m, 1 jam 52 menit)
+        Regex("(?i)(\\d+)\\s*(?:h|hr|hrs|hour|hours|j|jam)\\s*(\\d+)\\s*(?:m|min|mins|minute|minutes|menit)").find(text)?.let { m ->
+            val hours = m.groupValues[1].toIntOrNull() ?: 0
+            val mins = m.groupValues[2].toIntOrNull() ?: 0
+            val total = hours * 60 + mins
+            if (total in 1..600) return total
+        }
+
+        // Format jam saja (contoh: 2h, 2 jam)
+        Regex("(?i)\\b(\\d+)\\s*(?:h|hr|hrs|hour|hours|j|jam)\\b").find(text)?.let { m ->
+            val total = (m.groupValues[1].toIntOrNull() ?: 0) * 60
+            if (total in 1..600) return total
+        }
+
+        // Format menit saja (contoh: 112 min, 112 menit, 112m)
+        Regex("(?i)\\b(\\d+)\\s*(?:m|min|mins|minute|minutes|menit)\\b").find(text)?.let { m ->
+            val total = m.groupValues[1].toIntOrNull() ?: 0
+            if (total in 1..600) return total
+        }
+
+        // Format HH:MM:SS atau H:MM (contoh: 01:52:00 atau 1:52)
+        Regex("\\b(\\d{1,2}):(\\d{2})(?::\\d{2})?\\b").find(text)?.let { m ->
+            val hours = m.groupValues[1].toIntOrNull() ?: 0
+            val mins = m.groupValues[2].toIntOrNull() ?: 0
+            val total = hours * 60 + mins
+            if (total in 1..600) return total
+        }
+
+        return null
+    }
+
+    private fun extractDetailDuration(document: org.jsoup.nodes.Document, detailScope: Element?): Int? {
+        val candidates = mutableListOf<String>()
+        val scopes = listOfNotNull(detailScope, document)
+
+        for (scope in scopes) {
+            scope.select("[itemprop='duration']").forEach { el ->
+                el.attr("content").trim().takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
+                el.text().trim().takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
+            }
+            scope.select("span.duration, div.duration, span.runtime, div.runtime").forEach { el ->
+                el.text().trim().takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
+            }
+            scope.select("div.info-tag span, div.movie-info span, div.detail p:contains(Durasi), div.movie-info p:contains(Durasi), tr:contains(Durasi) td").forEach { el ->
+                el.text().trim().takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
+            }
+        }
+
+        for (candidate in candidates.distinct()) {
+            parseDurationMinutes(candidate)?.let { return it }
+        }
+        return null
+    }
+
     data class LkSearchResponse(@JsonProperty("totalPages") val totalPages: Int?, @JsonProperty("data") val data: List<LkSearchData>?)
     data class LkSearchData(@JsonProperty("title") val title: String?, @JsonProperty("slug") val slug: String?, @JsonProperty("type") val type: String?, @JsonProperty("poster") val poster: String?, @JsonProperty("quality") val quality: String?, @JsonProperty("year") val year: Int?)
     private data class VideonodeApiResponse(@JsonProperty("embedUrl") val embedUrl: String? = null)
@@ -322,7 +368,9 @@ class LayarKacaProvider : MainAPI() {
         val displayTitle = formatTitleWithYear(cleanTitle, year)
         val quality = getQualityFromString(element.select("span.label").text())
         val rating = parsePosterRating(element)
-        if (rating != null) ratingCacheKey(href)?.let { posterRatingCache[it] = rating }
+        val key = cacheKey(href)
+        if (rating != null && key != null) posterRatingCache[key] = rating
+        if (posterUrl != null && key != null) posterUrlCache[key] = posterUrl
         val isSeries = rawHref.contains("/nontondrama", ignoreCase = true) ||
             element.select("span.episode").isNotEmpty() ||
             element.selectFirst("span.duration")?.text()?.contains("S.") == true
@@ -358,6 +406,7 @@ class LayarKacaProvider : MainAPI() {
                 val cleanTitle = getCleanTitle(rawTitle)
                 val href = fixUrl(slug)
                 val posterUrl = fixPosterUrl(item.poster?.let { "https://poster.assetsy.de/wp-content/uploads/$it" })
+                if (posterUrl != null) cacheKey(href)?.let { posterUrlCache[it] = posterUrl }
                 val itemYear = item.year ?: extractYearFromUrl(href) ?: extractYearFromText(rawTitle)
                 val displayTitle = formatTitleWithYear(cleanTitle, itemYear)
                 if (item.type?.contains("series", true) == true) {
@@ -431,8 +480,11 @@ class LayarKacaProvider : MainAPI() {
         val plot = document.select("div.synopsis, div.entry-content p, [itemprop='description']").text().trim()
             .ifEmpty { document.select("meta[name='description']").attr("content").trim() }
         val fallbackPoster = fixPosterUrl(document.select("meta[property='og:image']").attr("content").ifEmpty { document.select("div.poster img").attr("src") })
+        val finalPoster = cacheKey(url)?.let { posterUrlCache[it] }
+            ?: cacheKey(cleanUrl)?.let { posterUrlCache[it] }
+            ?: fallbackPoster
         val detailScope = document.selectFirst("div.movie-info, div.detail, div.info-wrapper, main section:not([class*=related]):not([class*=widget])")
-        val ratingValue = ratingCacheKey(url)?.let { posterRatingCache[it] } ?: extractDetailRating(document, detailScope)
+        val ratingValue = cacheKey(url)?.let { posterRatingCache[it] } ?: extractDetailRating(document, detailScope)
         val year = extractYearFromUrl(cleanUrl) ?: extractYearFromUrl(url) ?: extractYearFromText(rawTitle)
         val displayTitle = formatTitleWithYear(title, year)
         val tags = document.select("div.tag-list a, div.genre a").map { it.text() }
@@ -447,7 +499,7 @@ class LayarKacaProvider : MainAPI() {
             val sNos = Regex("\"s\"\\s*:\\s*(\\d+)").findAll(jsonScript).map { it.groupValues[1].toIntOrNull() }.toList()
             for (i in slugs.indices) {
                 episodes.add(newEpisode(fixUrl(slugs[i])) {
-                    this.name = titles.getOrNull(i) ?: "Episode ${i + 1}"; this.season = sNos.getOrNull(i); this.episode = epNos.getOrNull(i); this.posterUrl = fallbackPoster
+                    this.name = titles.getOrNull(i) ?: "Episode ${i + 1}"; this.season = sNos.getOrNull(i); this.episode = epNos.getOrNull(i); this.posterUrl = finalPoster
                 })
             }
         }
@@ -461,7 +513,7 @@ class LayarKacaProvider : MainAPI() {
                     episodes.add(newEpisode(fixUrl(epHref)) {
                         this.name = epText
                         this.episode = epNum
-                        this.posterUrl = fallbackPoster
+                        this.posterUrl = finalPoster
                     })
                 }
             }
@@ -469,22 +521,7 @@ class LayarKacaProvider : MainAPI() {
         val movieRecommendations = if (episodes.isEmpty() && recommendations.isEmpty()) {
             document.select("div.related-video li.slider, div.related-video article, div[class*=related] article").mapNotNull { toMovieRecommendation(it) }.distinctBy { it.url }
         } else recommendations
-        var tmdbPoster: String? = null
-        var tmdbBackdrop: String? = null
-        var tmdbRuntimeMinutes: Int? = null
-        try {
-            val encodedTitle = URLEncoder.encode(title, "UTF-8")
-            val tmdbRes = app.get("https://api.themoviedb.org/3/search/multi?api_key=1865f43a0549ca50d341dd9ab8b29f49&query=$encodedTitle").parsedSafe<TmdbSearchResponse>()
-            val match = tmdbRes?.results?.firstOrNull()
-            if (match != null) {
-                tmdbPoster = match.poster_path?.let { "https://image.tmdb.org/t/p/original$it" }
-                tmdbBackdrop = match.backdrop_path?.let { "https://image.tmdb.org/t/p/original$it" }
-                if (episodes.isEmpty() && match.id != null) {
-                    tmdbRuntimeMinutes = app.get("https://api.themoviedb.org/3/movie/${match.id}?api_key=1865f43a0549ca50d341dd9ab8b29f49")
-                        .parsedSafe<TmdbMovieRuntimeResponse>()?.runtime?.takeIf { it > 0 }
-                }
-            }
-        } catch (_: Exception) {}
+
         var trailerUrl = document.select("iframe[src*='youtube.com']").attr("src")
         if (trailerUrl.isBlank()) trailerUrl = Regex("youtube\\.com/embed/([a-zA-Z0-9_-]+)").find(document.html())?.groupValues?.get(1) ?: ""
         val ytId = Regex("(?:youtube\\.com/(?:watch\\?v=|embed/)|youtu\\.be/)([a-zA-Z0-9_-]{11})").find(trailerUrl)?.groupValues?.get(1) ?: trailerUrl.takeIf { it.length == 11 }
@@ -492,15 +529,16 @@ class LayarKacaProvider : MainAPI() {
 
         return if (episodes.isNotEmpty()) {
             newTvSeriesLoadResponse(displayTitle, cleanUrl, TvType.TvSeries, episodes) {
-                this.posterUrl = tmdbPoster ?: fallbackPoster; this.backgroundPosterUrl = tmdbBackdrop ?: tmdbPoster ?: fallbackPoster
+                this.posterUrl = finalPoster
+                this.backgroundPosterUrl = finalPoster
                 this.plot = plot; this.year = year; this.score = Score.from10(ratingValue); this.tags = tags; this.actors = actors; this.recommendations = recommendations
                 if (!finalTrailerUrl.isNullOrEmpty()) this.trailers.add(TrailerData(finalTrailerUrl, null, false))
             }
         } else {
-            // Pola durasi mengadopsi AdiXtream (runtime menit -> LoadResponse.duration)
-            val runtimeMinutes = tmdbRuntimeMinutes
+            val runtimeMinutes = extractDetailDuration(document, detailScope)
             newMovieLoadResponse(displayTitle, cleanUrl, TvType.Movie, cleanUrl) {
-                this.posterUrl = tmdbPoster ?: fallbackPoster; this.backgroundPosterUrl = tmdbBackdrop ?: tmdbPoster ?: fallbackPoster
+                this.posterUrl = finalPoster
+                this.backgroundPosterUrl = finalPoster
                 this.plot = plot; this.year = year; this.score = Score.from10(ratingValue)
                 this.duration = runtimeMinutes
                 this.tags = tags; this.actors = actors; this.recommendations = movieRecommendations
@@ -600,22 +638,24 @@ class LayarKacaProvider : MainAPI() {
             return false
         }
 
-        val collectedLinks = mutableListOf<ExtractorLink>()
-        var routedPlayers = 0
+        val emittedCount = AtomicInteger(0)
+        val routedPlayers = AtomicInteger(0)
+
         val tracedCallback: (ExtractorLink) -> Unit = { link ->
-            collectedLinks.add(link)
+            emittedCount.incrementAndGet()
             Log.d(
                 DEBUG_TAG,
                 "callback media source=${link.source} name=${link.name} type=${link.type} " +
                     "url=${link.url} referer=${link.referer} headers=${link.headers.keys}"
             )
+            callback(link)
         }
 
-        allSources.forEach { rawPlayer ->
+        allSources.amap { rawPlayer ->
             val resolvedUrl = resolveVideonode(rawPlayer, currentUrl)
             if (resolvedUrl.isNullOrBlank()) {
                 Log.w(DEBUG_TAG, "routing failed rawPlayer=$rawPlayer reason=resolver_empty")
-                return@forEach
+                return@amap
             }
 
             val extractorReferer = if (hostMatches(rawPlayer, "videonode.de")) rawPlayer else currentUrl
@@ -624,20 +664,20 @@ class LayarKacaProvider : MainAPI() {
             when {
                 hostMatches(resolvedUrl, "emturbovid.com") ||
                     hostMatches(resolvedUrl, "turbovidhls.com") -> {
-                    routedPlayers++
+                    routedPlayers.incrementAndGet()
                     Lk21TurboExtractor().getUrl(resolvedUrl, extractorReferer, subtitleCallback, tracedCallback)
                 }
                 resolvedUrl.contains("/iframe/turbovip/") -> {
-                    routedPlayers++
+                    routedPlayers.incrementAndGet()
                     val id = resolvedUrl.substringAfter("/iframe/turbovip/").substringBefore("/")
                     Lk21TurboExtractor().getUrl("https://turbovidhls.com/t/$id", currentUrl, subtitleCallback, tracedCallback)
                 }
                 hostMatches(resolvedUrl, "playcdn.de") -> {
-                    routedPlayers++
+                    routedPlayers.incrementAndGet()
                     PlayCdnP2PExtractor().getUrl(resolvedUrl, extractorReferer, subtitleCallback, tracedCallback)
                 }
                 resolvedUrl.contains("/iframe/p2p/") -> {
-                    routedPlayers++
+                    routedPlayers.incrementAndGet()
                     val id = resolvedUrl.substringAfter("/iframe/p2p/").substringBefore("/")
                     HowNetworkExtractor().getUrl("https://cloud.hownetwork.xyz/video.php?id=$id", currentUrl, subtitleCallback, tracedCallback)
                 }
@@ -645,7 +685,7 @@ class LayarKacaProvider : MainAPI() {
                     hostMatches(resolvedUrl, "mfw09.org") ||
                     hostMatches(resolvedUrl, "gn1r5n.org") ||
                     hostMatches(resolvedUrl, "weneverbeenfree.com") -> {
-                    routedPlayers++
+                    routedPlayers.incrementAndGet()
                     Log.d(DEBUG_TAG, "extractor=Cast resolvedIframe=$resolvedUrl referer=$extractorReferer")
                     try {
                         CastExtractor().getUrl(resolvedUrl, extractorReferer, subtitleCallback, tracedCallback)
@@ -654,7 +694,7 @@ class LayarKacaProvider : MainAPI() {
                     }
                 }
                 resolvedUrl.contains("/iframe/cast/") -> {
-                    routedPlayers++
+                    routedPlayers.incrementAndGet()
                     val id = resolvedUrl.substringAfter("/iframe/cast/").substringBefore("/")
                     CastExtractor().getUrl("https://weneverbeenfree.com/e/$id", currentUrl, subtitleCallback, tracedCallback)
                 }
@@ -663,11 +703,11 @@ class LayarKacaProvider : MainAPI() {
                     hostMatches(resolvedUrl, "abysscdn.com") ||
                     hostMatches(resolvedUrl, "abyss.to")) &&
                     !resolvedUrl.contains("/iframe/hydrax/") -> {
-                    routedPlayers++
+                    routedPlayers.incrementAndGet()
                     AbyssExtractor().getUrl(resolvedUrl, currentUrl, subtitleCallback, tracedCallback)
                 }
                 resolvedUrl.contains("/iframe/hydrax/") -> {
-                    routedPlayers++
+                    routedPlayers.incrementAndGet()
                     val id = resolvedUrl.substringAfter("/iframe/hydrax/").substringBefore("/")
                     AbyssExtractor().getUrl("https://abyssplayer.com/?v=$id", currentUrl, subtitleCallback, tracedCallback)
                 }
@@ -675,22 +715,11 @@ class LayarKacaProvider : MainAPI() {
             }
         }
 
-        val orderedLinks = collectedLinks
-            .sortedWith(
-                compareBy<ExtractorLink> { sourcePriority(it) }
-                    .thenByDescending { it.quality }
-            )
-
-        orderedLinks.forEach { link ->
-            callback(link)
-        }
-
         Log.d(
             DEBUG_TAG,
-            "loadLinks done page=$currentUrl routed=$routedPlayers emittedMedia=${orderedLinks.isNotEmpty()} " +
-                "order=${orderedLinks.map { it.name }}"
+            "loadLinks done page=$currentUrl routed=${routedPlayers.get()} emittedMedia=${emittedCount.get() > 0}"
         )
-        return orderedLinks.isNotEmpty()
+        return emittedCount.get() > 0
     }
 
     override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
