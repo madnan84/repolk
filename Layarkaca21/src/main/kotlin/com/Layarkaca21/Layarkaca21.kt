@@ -278,8 +278,9 @@ class LayarKacaProvider : MainAPI() {
     private fun extractDetailRating(document: org.jsoup.nodes.Document, detailScope: Element?): Double? {
         val scopedCandidates = listOfNotNull(
             detailScope?.selectFirst("[itemprop='ratingValue']")?.let { it.attr("content").trim().ifEmpty { it.text().trim() } },
-            detailScope?.selectFirst("span.rating-value, div.rating-value")?.text(),
-            detailScope?.selectFirst("span.rating")?.text()
+            detailScope?.selectFirst("span.rating-value, div.rating-value, span.rating-number")?.text(),
+            detailScope?.selectFirst("span.rating")?.text(),
+            document.selectFirst("span.rating-number")?.text()
         )
         for (candidate in scopedCandidates) parseRatingValue(candidate)?.let { return it }
         return null
@@ -289,15 +290,7 @@ class LayarKacaProvider : MainAPI() {
         val text = raw?.trim().orEmpty()
         if (text.isEmpty()) return null
 
-        // 1. Format ISO-8601 (contoh: PT3H22M, PT202M)
-        Regex("(?i)^PT(?:(\\d+)H)?(?:(\\d+)M)?(?:\\d+S)?$").find(text)?.let { m ->
-            val hours = m.groupValues[1].toIntOrNull() ?: 0
-            val mins = m.groupValues[2].toIntOrNull() ?: 0
-            val total = hours * 60 + mins
-            if (total in 15..600) return total
-        }
-
-        // 2. Format jam + menit (contoh: 3h 22m, 3j 22m, 3 jam 22 menit, 3h22m)
+        // 1. Format jam + menit (contoh: 3h 22m, 3j 22m, 3 jam 22 menit, 3h22m)
         Regex("(?i)(\\d+)\\s*(?:h|hr|hrs|hour|hours|j|jam)\\s*(\\d+)\\s*(?:m|min|mins|minute|minutes|menit)\\b").find(text)?.let { m ->
             val hours = m.groupValues[1].toIntOrNull() ?: 0
             val mins = m.groupValues[2].toIntOrNull() ?: 0
@@ -305,8 +298,16 @@ class LayarKacaProvider : MainAPI() {
             if (total in 15..600) return total
         }
 
-        // 3. Format HH:MM:SS atau H:MM (contoh: 03:22:00 atau 3:22)
+        // 2. Format HH:MM:SS atau H:MM (contoh: 03:22, 3:22, 03:22:00)
         Regex("\\b(\\d{1,2}):(\\d{2})(?::\\d{2})?\\b").find(text)?.let { m ->
+            val hours = m.groupValues[1].toIntOrNull() ?: 0
+            val mins = m.groupValues[2].toIntOrNull() ?: 0
+            val total = hours * 60 + mins
+            if (total in 15..600) return total
+        }
+
+        // 3. Format ISO-8601 (contoh: PT3H22M, PT202M)
+        Regex("(?i)^PT(?:(\\d+)H)?(?:(\\d+)M)?(?:\\d+S)?$").find(text)?.let { m ->
             val hours = m.groupValues[1].toIntOrNull() ?: 0
             val mins = m.groupValues[2].toIntOrNull() ?: 0
             val total = hours * 60 + mins
@@ -337,40 +338,38 @@ class LayarKacaProvider : MainAPI() {
     }
 
     private fun extractDetailDuration(document: org.jsoup.nodes.Document, detailScope: Element?): Int? {
-        val candidates = mutableListOf<String>()
-
-        // Prioritas 1: Schema itemprop="duration" di halaman utama
-        document.select("[itemprop='duration']").forEach { el ->
-            if (el.parents().none { it.className().contains("related", true) || it.className().contains("widget", true) }) {
-                el.attr("content").trim().takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
-                el.text().trim().takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
-            }
+        // Prioritas 1: JSON watch-history-data di halaman film LK21 (contoh: "runtime":"03:22")
+        val watchHistoryJson = document.selectFirst("script#watch-history-data")?.data().orEmpty()
+            .ifBlank { document.selectFirst("script#watch-history-data")?.html().orEmpty() }
+        if (watchHistoryJson.isNotBlank()) {
+            Regex("\"runtime\"\\s*:\\s*\"([^\"]+)\"").find(watchHistoryJson)
+                ?.groupValues?.getOrNull(1)
+                ?.let { parseDurationMinutes(it, strictOnly = true) }
+                ?.let { return it }
         }
 
-        // Prioritas 2: Elemen khusus durasi di dalam area detail film
-        val scope = detailScope ?: document.selectFirst("main, article, div#content") ?: document
-        scope.select("span.duration, div.duration, span.runtime, div.runtime").forEach { el ->
-            if (el.parents().none { it.className().contains("related", true) || it.className().contains("widget", true) }) {
-                el.text().trim().takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
-            }
-        }
-
-        // Prioritas 3: Tag info & baris "Durasi" di area detail film
-        scope.select("div.info-tag span, div.movie-info span, div.detail p:contains(Durasi), div.movie-info p:contains(Durasi), tr:contains(Durasi) td").forEach { el ->
-            if (el.parents().none { it.className().contains("related", true) || it.className().contains("widget", true) }) {
-                el.text().trim().takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
-            }
-        }
-
-        val uniqueCandidates = candidates.distinct()
-
-        // Tahap 1: Cari format durasi yang paling pasti dulu (3h 22m, 3:22, 202 min, PT3H22M)
-        for (candidate in uniqueCandidates) {
+        // Prioritas 2: Tag info di halaman detail film LK21 (contoh: <div class="info-tag">...<span>3h 22m</span></div>)
+        val infoTagSpans = document.select("div.movie-info div.info-tag span, div.info-tag span")
+            .map { it.text().trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        for (candidate in infoTagSpans) {
             parseDurationMinutes(candidate, strictOnly = true)?.let { return it }
         }
 
-        // Tahap 2: Fallback ke format jam/menit tunggal (minimal 15 menit)
-        for (candidate in uniqueCandidates) {
+        // Prioritas 3: Elemen durasi lain di area detail film (di luar related/widget)
+        val candidates = mutableListOf<String>()
+        val scope = detailScope ?: document.selectFirst("main, article, div#content") ?: document
+        scope.select("span.duration, div.duration, span.runtime, div.runtime, div.detail p:contains(Durasi), div.movie-info p:contains(Durasi), tr:contains(Durasi) td").forEach { el ->
+            if (el.parents().none { it.className().contains("related", true) || it.className().contains("widget", true) }) {
+                el.text().trim().takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
+            }
+        }
+
+        for (candidate in candidates.distinct()) {
+            parseDurationMinutes(candidate, strictOnly = true)?.let { return it }
+        }
+        for (candidate in (infoTagSpans + candidates).distinct()) {
             parseDurationMinutes(candidate, strictOnly = false)?.let { return it }
         }
 
