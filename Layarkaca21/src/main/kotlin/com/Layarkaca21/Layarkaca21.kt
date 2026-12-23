@@ -527,9 +527,20 @@ class LayarKacaProvider : MainAPI() {
                 })
             }
         }
-        if (episodes.isEmpty()) {
+        val isExplicitMoviePage =
+            document.selectFirst("body[data-web_type='movie'], div.main-player[data-host='movie'], div.main-player[data-related_type='movie']") != null &&
+                !cleanUrl.contains("nontondrama", ignoreCase = true)
+
+        if (episodes.isEmpty() && !isExplicitMoviePage) {
             val epRegex = Regex("(?i)(?:ep(?:isode)?|eps)\\s*(\\d+)")
             document.select("ul.episodes li a, div.mob-list-eps a, .episode-list a, a[href*='episode'], a[href*='season']").forEach { epEl ->
+                val isOutsideEpisodeArea = epEl.parents().any { parent ->
+                    val cls = parent.className().lowercase()
+                    val tag = parent.tagName().lowercase()
+                    cls.contains("related") || cls.contains("widget") || cls.contains("video-list") ||
+                        cls.contains("popular") || tag == "header" || tag == "nav" || tag == "footer"
+                }
+                if (isOutsideEpisodeArea) return@forEach
                 val epHref = epEl.attr("href").trim()
                 if (epHref.isNotBlank() && !epHref.startsWith("#")) {
                     val epText = epEl.text().trim().ifEmpty { "Episode ${episodes.size + 1}" }
