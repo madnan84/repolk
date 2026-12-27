@@ -27,7 +27,7 @@ class LayarKacaProvider : MainAPI() {
     }
 
     override var mainUrl = "https://tv14.lk21official.cc"
-    override var name = "Layarkaca21"
+    override var name = "LK21"
     override val hasMainPage = true
     override var lang = "id"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
